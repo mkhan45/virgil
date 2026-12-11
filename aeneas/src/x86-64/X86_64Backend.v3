@@ -9,6 +9,7 @@ component X86_64Common {
 		var config = MachLoweringConfig.new();
 		config.Int32Arith = true;
 		config.Int64Arith = true;
+		config.ThreadRegister = true;
 		config.ExplicitDivChecks = true;
 		config.ExplicitModChecks = true;
 		config.IntConvertFUnsigned = false; // no unsigned conversions until AVX?
@@ -28,7 +29,8 @@ component X86_64Common {
 	];
 	def KERNEL_RETURN_REGS = [
 		X86_64RegSet.RAX,
-		X86_64RegSet.RDX // TODO
+		X86_64RegSet.RDX,
+		X86_64RegSet.RCX // Darwin: rflags, whose carry bit signals an error
 	];
 }
 
@@ -61,10 +63,11 @@ class X86_64Backend extends MachBackend {
 			objReg = X86_64Regs.RAX;
 			sizeReg = X86_64Regs.RAX;
 		}
-		codegen = SsaX86_64Gen.new(context, mach, asm, w, dwarf);
-		if (compiler.useGlobalRegAllocMatcher != VstMatcher.None) allocateRegsGlobal = GlobalRegAlloc.new(X86_64RegSet.SET, codegen).allocate;
-		if (compiler.LocalRegAlloc) allocateRegs = LocalRegAlloc.new(X86_64RegSet.SET, codegen).allocate;
-		else allocateRegs = SimpleRegAlloc.new(X86_64RegSet.SET, codegen).allocate;
+		var regSet = if(threadRegister, Regs.THREAD_SET, Regs.SET);
+		codegen = SsaX86_64Gen.new(context, mach, regSet, asm, w, dwarf);
+		if (compiler.useGlobalRegAllocMatcher != VstMatcher.None) allocateRegsGlobal = GlobalRegAlloc.new(regSet, codegen).allocate;
+		if (compiler.LocalRegAlloc) allocateRegs = LocalRegAlloc.new(regSet, codegen).allocate;
+		else allocateRegs = SimpleRegAlloc.new(regSet, codegen).allocate;
 
 		if (prog.numImports > 0) {
 			mach.importAdapterGen = MachImportAdapterGen.new(compiler, mach, X86_64CallConv.getForSystemV);
@@ -80,8 +83,9 @@ class X86_64Backend extends MachBackend {
 		if (test) genTestInputs(main, frame);
 		// switch to compiler-provided stack before initializing the runtime
 		if (CLOptions.STACK_SIZE.get() > 0) {
-			var stackEnd = ref(CiRuntimeModule.STACK_END);
-			asm.q.lea(X86_64Regs.RSP, stackEnd);
+			// the stack may be farther than a 32-bit displacement from the code
+			asm.movq_r_l(X86_64Regs.RSP, 0x1010101020202020L);
+			asm.recordAbs64(asm.w.pos - 8, X86_64AddrRef.new(null, null, 0, CiRuntimeModule.STACK_END, false));
 		}
 		// call main
 		asm.callr_v3(mach.addrOfMethod(main));
@@ -127,6 +131,13 @@ class X86_64Backend extends MachBackend {
 		// callerParam(0) = this
 		// callerParam(1) = size
 		asm.movq_r_r(sizeReg, scratchReg); // reload saved size
+		jumpRiGc(); // load other args and tail call runtime
+	}
+	def genGcStub() {
+		// force a collection by calling RiRuntime.gc() with a size of 0
+		// callerParam(0) = this
+		// callerParam(1) = size
+		asm.movd_r_i(sizeReg, 0);
 		jumpRiGc(); // load other args and tail call runtime
 	}
 	def jumpRiGc() {
@@ -300,7 +311,7 @@ class X86_64Backend extends MachBackend {
 		asm.lea(dest, X86_64Addr.new(null, len, byte.!(scale), mach.getArrayElemOffset(arrayType, 0) + adjust));
 		if (align) asm.and_r_i(dest, -1 ^ adjust);
 		asmAlloc(dest);
-		asm.movq_m_i(dest.indirect(), Int.unbox(mach.objectTag(arrayType)));
+		asm.movq_m_i(dest.indirect(), mach.runtime.getObjectTag(arrayType));
 		asm.movq_m_r(dest.plus(mach.getArrayLengthOffset(arrayType)), len);
 	}
 	def asmAlloc(reg: X86_64Gpr) {

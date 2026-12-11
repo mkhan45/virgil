@@ -31,11 +31,7 @@ component Int {
 		if (t == null) t = cache[index] = IntType.!(Int_TypeCon.new(byte.view(width), signed).singleton);
 		return t;
 	}
-	def getTypeCon(signed: bool, width: int) -> Int_TypeCon {
-		var t = getType(signed, width);
-		return if(t != null, Int_TypeCon.!(t.typeCon));
-	}
-	def lookupFsi(name: string, signed: bool) -> Int_TypeCon {
+	def lookupFsi(name: string, signed: bool) -> TypeCon {
 		if (name.length < 2 || name.length > 3) return null;
 		var width = name[1] - int.view('0');
 		if (width < 1 || width > 9) return null;
@@ -44,7 +40,8 @@ component Int {
 			if (low < 0 || low > 9) return null;
 			width = width * 10 + low;
 		}
-		return getTypeCon(signed, width);
+		var it = getType(signed, width);
+		return if(it != null, it.typeCon);
 	}
 	def unbox(val: Val) -> int {
 		if (val == null) return 0;
@@ -143,30 +140,30 @@ class IntType extends PrimType {
 		if (v == 0) return null;
 		return Box.new(v);
 	}
-	def opEq() -> Operator { return opcache().compare(V3Infix.EqEq, Opcode.IntEq); }
-	def opLt() -> Operator { return opcache().compare(V3Infix.Lt, Opcode.IntLt); }
-	def opLtEq() -> Operator { return opcache().compare(V3Infix.LtEq, Opcode.IntLteq); }
-	def opAdd() -> Operator { return opcache().arith(V3Infix.Add, Opcode.IntAdd); }
-	def opSub() -> Operator { return opcache().arith(V3Infix.Sub, Opcode.IntSub); }
-	def opMul() -> Operator { return opcache().arith(V3Infix.Mul, Opcode.IntMul); }
-	def opDiv() -> Operator { return opcache().arith(V3Infix.Div, Opcode.IntDiv); }
-	def opMod() -> Operator { return opcache().arith(V3Infix.Mod, Opcode.IntMod); }
-	def opAnd() -> Operator { return opcache().arith(V3Infix.And, Opcode.IntAnd); }
-	def opOr() -> Operator { return opcache().arith(V3Infix.Or, Opcode.IntOr); }
-	def opXor() -> Operator { return opcache().arith(V3Infix.Xor, Opcode.IntXor); }
-	def opShl() -> Operator { return opcache().shift(V3Infix.Shl, Opcode.IntShl); }
-	def opSar() -> Operator { return opcache().shift(V3Infix.Sar, if(signed, Opcode.IntSar, Opcode.IntShr)); }
-	def opShr() -> Operator { return opcache().shift(V3Infix.Shr, Opcode.IntShr); }
+	def opEq() -> Operator { return opcache().get(V3Infix.EqEq, Opcode.IntEq); }
+	def opLt() -> Operator { return opcache().get(V3Infix.Lt, Opcode.IntLt); }
+	def opLtEq() -> Operator { return opcache().get(V3Infix.LtEq, Opcode.IntLteq); }
+	def opAdd() -> Operator { return opcache().get(V3Infix.Add, Opcode.IntAdd); }
+	def opSub() -> Operator { return opcache().get(V3Infix.Sub, Opcode.IntSub); }
+	def opMul() -> Operator { return opcache().get(V3Infix.Mul, Opcode.IntMul); }
+	def opDiv() -> Operator { return opcache().get(V3Infix.Div, Opcode.IntDiv); }
+	def opMod() -> Operator { return opcache().get(V3Infix.Mod, Opcode.IntMod); }
+	def opAnd() -> Operator { return opcache().get(V3Infix.And, Opcode.IntAnd); }
+	def opOr() -> Operator { return opcache().get(V3Infix.Or, Opcode.IntOr); }
+	def opXor() -> Operator { return opcache().get(V3Infix.Xor, Opcode.IntXor); }
+	def opShl() -> Operator { return opcache().get(V3Infix.Shl, Opcode.IntShl); }
+	def opSar() -> Operator { return opcache().get(V3Infix.Sar, if(signed, Opcode.IntSar, Opcode.IntShr)); }
+	def opShr() -> Operator { return opcache().get(V3Infix.Shr, Opcode.IntShr); }
 	def opPack() -> Operator {
 		var tv = TypeUtil.newTypeParamWithConstraint(TypeUtil.BUILTIN_TOKEN, TypeUtil.globalCache,
 			true, checkIntPackTypeArg(this, _, _));
-		return V3Op.newVstSugar(VstOperator.IntPack, [tv, this], [tv], this);
+		return Opcode.VstSugar(VstOperator.IntPack, [tv, this], [tv], this).op();
 	}
 	def opUnpack() -> Operator {
 		var tv = TypeUtil.newTypeParamWithConstraint(TypeUtil.BUILTIN_TOKEN, TypeUtil.globalCache,
 			true, checkIntUnpackTypeArg(this, _, _));
 		// from `this` (IntType) to `tv` type
-		return V3Op.newVstSugar(VstOperator.IntUnpack, [this, tv], [this], tv);
+		return Opcode.VstSugar(VstOperator.IntUnpack, [this, tv], [this], tv).op();
 	}
 	def unsigned() -> IntType {
 		return if(signed, Int.getType(false, width), this);
@@ -207,55 +204,31 @@ class IntType extends PrimType {
 	}
 	def viewl(l: long) -> long {
 		if (signed) return (l << lshift) >> lshift;
-		return (l << ishift) >>> lshift;
+		return (l << lshift) >>> lshift;
 	}
 	def viewq(l: u64) -> u64 {
 		if (signed) return u64.view(long.view(l << lshift) >> lshift);
-		return (l << ishift) >>> lshift;
+		return (l << lshift) >>> lshift;
 	}
 }
 // A cache of integer arithmetic operators that is referenced from the TypeCon.
 class IntOpCache(it: IntType) {
-	def typeArgs: Array<Type> = [it];
-	def tupleType = Tuple.newType(Lists.cons2(it, it));
-	def binopSig = Function.sig(tupleType, it);
-	def cmpSig = Function.sig(tupleType, Bool.TYPE);
 	def cache = Array<Operator>.new(V3Infix.None.tag + 1);
 
-	def compare(infix: V3Infix, opcode: Opcode) -> Operator {
+	def get(infix: V3Infix, opcode: IntType -> Opcode) -> Operator {
 		var op = cache[infix.tag];
 		if (op != null) return op;
-		return cache[infix.tag] = Operator.new(opcode, typeArgs, cmpSig);
-	}
-	def arith(infix: V3Infix, opcode: Opcode) -> Operator {
-		var op = cache[infix.tag];
-		if (op != null) return op;
-		return cache[infix.tag] = Operator.new(opcode, typeArgs, binopSig);
-	}
-	def shift(infix: V3Infix, opcode: Opcode) -> Operator {
-		var op = cache[infix.tag];
-		if (op != null) return op;
-		return cache[infix.tag] = Operator.new(opcode, typeArgs, Function.siga([it, Byte.TYPE], it));
+		return cache[infix.tag] = opcode(it).op();
 	}
 }
 
-def checkIntOpTypeArg(op: string, tv: TypeVarType, t: Type) -> Type {
-	match (t) {
-		x: FloatType => return t;
-		x: IntType => return t;
-	}
-	if (!tv.error) {
-		tv.error = true; // TODO: shouldn't set manually?
-		tv.error_msg = Strings.format1("%s requires integral type argument", op);
-	}
-	return null;
-}
 def checkIntViewTypeArg(width: int, tv: TypeVarType, t: Type) -> Type {
 	match (t) {
 		x: IntType => return t;
 		x: FloatType => if (x.width == width) return t;
 		x: BoolType => return t;
-		x: PointerType => return t; 
+		x: PointerType => return t;
+		x: EnumSetType => return t;
 	}
 	if (!tv.error) {
 		tv.error = true; // TODO: shouldn't set manually?
@@ -276,7 +249,7 @@ def checkIntViewI1TypeArg(tv: TypeVarType, t: Type) -> Type {
 	return checkIntViewTypeArg(1, tv, t);
 }
 def checkIntPackTypeArg(it: IntType, tv: TypeVarType, t: Type) -> Type {
-	var p = PackingUtils.packingWidth(t, null), pw = p.0, err = p.1;
+	var p = PackingUtils.flatPackingWidth(t, null), pw = p.0, err = p.1;
 	if (pw <= it.width && err == null) return t;
 	if (!tv.error) {
 		var buf = StringBuilder.new().put2("%q.pack cannot represent values of type %q", it.render, t.render);
@@ -286,8 +259,8 @@ def checkIntPackTypeArg(it: IntType, tv: TypeVarType, t: Type) -> Type {
 	}
 	return null;
 }
-def checkIntUnpackTypeArg(it: IntType, tv: TypeVarType, t: Type) -> Type { 
-	var p = PackingUtils.packingWidth(t, null), pw = p.0, err = p.1;
+def checkIntUnpackTypeArg(it: IntType, tv: TypeVarType, t: Type) -> Type {
+	var p = PackingUtils.flatPackingWidth(t, null), pw = p.0, err = p.1;
 	if (pw <= it.width && err == null) return t;
 	if (!tv.error) {
 		var buf = StringBuilder.new().put2("%q.unpack cannot represent values of type %q", it.render, t.render);

@@ -1,6 +1,18 @@
 // Copyright 2021 Ben L. Titzer. All rights reserved.
 // See LICENSE for details of Apache 2.0 license.
 
+component X86Lowering {
+	// SSE and x87 conversions produce the integer indefinite value (int.min) for NaN and out-of-range
+	// inputs and have no unsigned forms; MachLowering inserts the checks.
+	def newConfig() -> MachLoweringConfig {
+		var config = MachLoweringConfig.new();
+		config.IntConvertFUnsigned = false;
+		config.IntConvertFMapsNanToZero = false;
+		config.IntConvertFPosSaturates = false;
+		config.FloatConvertIUnsigned = false;
+		return config;
+	}
+}
 class X86Backend extends MachBackend {
 	def test: bool;
 	def debugMach = CLOptions.PRINT_MACH.val != VstMatcher.None;
@@ -95,6 +107,15 @@ class X86Backend extends MachBackend {
 		jumpRiGc(asm); // load other args and simply jump into runtime
 		// runtime will return to calling method directly
 	}
+	def genGcStub() {
+		// force a collection by calling RiRuntime.gc() with a size of 0
+		// callerParam(0) = this
+		// callerParam(1) = size
+		var sizeReg = asm.loc_r(frame, sizeLoc);
+		asm.movd_rm_i(sizeReg, 0);
+		jumpRiGc(asm); // load other args and simply jump into runtime
+		// runtime will return to calling method directly
+	}
 	def genCodeFromSsa() {
 		if (context.graph == null) return;
 		var gen = X86CodeGen.new(mach, context);
@@ -130,7 +151,7 @@ class X86Backend extends MachBackend {
 				loadOffset = asm.pos() - 4;
 			}
 			asm.jmp(vals.length * 4); // jump over the table
-			var tableAddr = int.!(w.addr());
+			var tableAddr = int.view(u32.!(w.addr()));
 			// emit table of argument values
 			for (v in vals) w.put_b32(V3.unboxI32(v[i - 1]));
 			w.at(loadOffset).put_b32(tableAddr - 4);
@@ -239,7 +260,7 @@ class X86Backend extends MachBackend {
 		asm.lea(dest, X86Addr.new(null, len, byte.!(scale), mach.getArrayElemOffset(arrayType, 0) + adjust));
 		if (align) asm.and.rm_i(dest, -1 ^ adjust);
 		asmAlloc(dest);
-		asm.movd_rm_i(dest.indirect(), Int.unbox(mach.objectTag(arrayType)));
+		asm.movd_rm_i(dest.indirect(), mach.runtime.getObjectTag(arrayType));
 		asm.movd_rm_r(dest.plus(mach.getArrayLengthOffset(arrayType)), len);
 	}
 	def asmAlloc(reg: X86Reg) {

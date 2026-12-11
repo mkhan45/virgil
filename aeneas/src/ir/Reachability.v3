@@ -1,11 +1,12 @@
 // Copyright 2013 Google Inc. All rights reserved.
 // See LICENSE for details of Apache 2.0 license.
 
-// Constants representing flags for reachability analysis
+// Constants representing flags for reachability analysis.
 enum RaFact {
 	RM_LIVE,
 	RF_NORMALIZED,
 	RF_READ,
+	RF_RETAIN,
 	RF_WRITTEN,
 	RF_INIT,
 	RF_VAL_ONE,
@@ -18,6 +19,8 @@ enum RaFact {
 	RC_ENUM,
 	RC_CLOSURE,
 	RC_BOXED,
+	RC_DESC_HEADER,
+	RC_DESC_SLOTS,
 }
 
 def DUMP: Terminal;
@@ -29,7 +32,6 @@ def live(facts: RaFact.set) -> bool {
        	return (facts & (RaFact.RC_LIVE | RaFact.RC_ALLOC)) != NONE;
 }
 
-def MONO_TYPEARGS: Array<Type> = [Oop.TYPE];
 
 def EQUALS_VST_FUNC = VstFunc.new(null, ReturnType.Void, null);
 def EQUALS_VST_METHOD = VstMethod.new(false, Token.new(null, "==", 0, 0), null, EQUALS_VST_FUNC);
@@ -48,8 +50,10 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 	var defaultValues: HashMap<Type, Val>;
 	var liveMethods = Vector<RaMethod>.new();
 	var normalizer: ReachabilityNormalizer;
+	// Forces every hierarchy to use descriptor headers, to test the encoding by itself.
+	def forceDescriptorExtensions = CLOptions.DESCEXT.get();
 
-	// perform the analysis, starting from the roots
+	// Perform the analysis, starting from the roots.
 	def analyze() {
 		for (i < oldIr.roots.length) {
 			var meth = oldIr.roots[i].spec;
@@ -57,6 +61,38 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 			makeType(meth.receiver);
 		}
 		queue.drain(); // do all work
+	}
+	// Whether {rc}'s objects use their descriptor as the header or a tag.
+	def usesDescriptorHeader(rc: RaClass) -> bool {
+		return rc != null && rc.orig != null && rc.orig.flags.C_HAS_DESCRIPTOR
+			&& rc.root().raFacts.RC_DESC_HEADER;
+	}
+	// Whether {rc}, a descriptor, reserves the metadata slots that branding writes.
+	def usesDescriptorSlots(rc: RaClass) -> bool {
+		return rc != null && rc.orig != null && rc.orig.flags.C_IS_DESCRIPTOR
+			&& rc.root().raFacts.RC_DESC_SLOTS;
+	}
+	// Branding {dt} makes it the object header of the objects it describes.
+	private def brandDescriptor(dt: ClassType) {
+		var described = dt.getDescribesType();
+		if (described == null) return; // rejected by the type checker
+		// The GC reads the size and reference map that branding writes out of {dt}.
+		makeClass(dt).root().raFacts |= RaFact.RC_DESC_SLOTS;
+		useDescriptorHeader(makeClass(described).root());
+	}
+	// Gives {root}'s hierarchy descriptor headers, which retains the descriptor field.
+	private def useDescriptorHeader(root: RaClass) {
+		root.raFacts |= RaFact.RC_DESC_HEADER;
+		// A descriptor that is itself described has no tag of its own, so the descriptor
+		// check must identify it by the type id in its metadata slots.
+		if (root.orig != null && root.orig.flags.C_IS_DESCRIPTOR) {
+			root.raFacts |= RaFact.RC_DESC_SLOTS;
+		}
+		var f = if(root.orig != null, root.orig.descriptorField());
+		if (f == null) return;
+		var rf = makeField2(root, f);
+		getField(rf);
+		rf.raFacts |= RaFact.RF_RETAIN;
 	}
 	def transform(config: NormalizerConfig) {
 		// make normalizer object available during normalization
@@ -130,7 +166,7 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 	// a quick check to see if a type is the same as its normalization
 	def isNormalType(t: Type) -> bool {
 		match(t.typeCon.kind) {
-			BOOL, INT, CLASS, OOP => return true;
+			BOOL, INT, CLASS, ANYREF => return true;
 			ARRAY => return isNormalType(V3Array.elementType(t));
 			_ => return false;
 		}
@@ -204,7 +240,7 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 			for (ml in c.methods) {
 				for (l = ml; l != null; l = l.tail) analyzeVirtual(rc, l.head);
 			}
-			if (c.raFacts.RC_EQUALITY) {
+			if (c.raFacts.RC_EQUALITY) { // XXX: superfluous with virtual dispatch?
 				if (!rc.setFact(RaFact.RC_EQUALITY) && V3.isVariant(rc.oldType)) getAndCompareAllFields(rc);
 			}
 		}
@@ -213,59 +249,37 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 	def analyzeVirtual(rc: RaClass, rm: RaMethod) {
 		var rv = rm.virtual;
 		if (rv == null) return;
-		var spec = oldIr.resolveMethodImpl(rc.oldType, rm.getSpec());
+		var spec: IrSpec;
+		if (rm.orig.flags.M_EQUALS) {
+			var meth = rc.orig.methods[IrUtil.EQUALS_METHOD_INDEX];
+			if (meth == null) meth = makeVariantEqualsMethod(rc);
+			spec = IrSpec.new(rc.oldType, [rc.oldType], meth);
+		} else {
+			spec = oldIr.resolveMethodImpl(rc.oldType, rm.getSpec());
+		}
 		var impl = makeMethod(spec.typeArgs, IrMethod.!(spec.member), null);
 		rv.addImpl(impl);
 		getMethod(null, impl);
 	}
-	def gatherCaseClasses(vec: Vector<IrClass>, decl: VstClass) -> Vector<IrClass> {
-		if (decl.cases == null) return vec;
-		for (c in decl.cases) {
-			vec.put(oldIr.getIrClass(c.decl.getDeclaredType()));
-			if (c.decl != decl) gatherCaseClasses(vec, c.decl);
-		}
-		return vec;
-	}
-	def generateVariantEquals(t: Type) -> RaClass {
-		var rc = makeClass(t);
-		while (rc.parent != null) rc = rc.parent;  // get root declaration.
-		if (rc.orig.methods[IrUtil.EQUALS_METHOD_INDEX] != null) return rc; // done.
-
-		var decl = V3.classDecl(rc.orig.ctype);
-		var cases = gatherCaseClasses(Vector<IrClass>.new(), decl);
-		var polyType = decl.getDeclaredType();
-
-		var method = IrMethod.new(polyType, null, Function.sig(polyType, Bool.TYPE));
-		method.source = EQUALS_VST_METHOD;
-		method.setFlag(IrFlag.M_EQUALS | IrFlag.M_INLINE);
-		rc.orig.methods[IrUtil.EQUALS_METHOD_INDEX] = method;
-		method.index = IrUtil.EQUALS_METHOD_INDEX;
-
-		// build overridden methods for each case that has fields
-		for (i < cases.length) {
-			var ic = cases[i];
-			var superType = V3.getSuperType(ic.ctype);
-			if (superType == null) superType = ic.ctype;
-			var pc = oldIr.getIrClass(superType);
-			var pm = pc.methods[IrUtil.EQUALS_METHOD_INDEX];
-			if (ic.fields.length > 0) {
-				pm.flags |= IrFlag.M_OVERRIDDEN;
-				pm = IrMethod.new(ic.ctype, null, Function.sig(polyType, Bool.TYPE));
-				pm.source = EQUALS_VST_METHOD;
-				pm.flags |= IrFlag.M_EQUALS;
-				pm.index = IrUtil.EQUALS_METHOD_INDEX;
-			}
-			ic.methods[IrUtil.EQUALS_METHOD_INDEX] = pm;
-		}
-		return rc;
+	def makeVariantEqualsMethod(rc: RaClass) -> IrMethod {
+		var receiver = rc.orig.ctype, root = V3.getRootType(receiver);
+		var meth = IrMethod.new(receiver, null, Function.sig(root, Bool.TYPE));
+		meth.source = EQUALS_VST_METHOD;
+		meth.setFlag(IrFlag.M_EQUALS | IrFlag.M_INLINE);
+		rc.orig.methods[IrUtil.EQUALS_METHOD_INDEX] = meth;
+		meth.index = IrUtil.EQUALS_METHOD_INDEX;
+		return meth;
 	}
 	// analyze a method's code
 	def analyzeMethod(rm: RaMethod) {
 		var graph = rm.orig.ssa;
-		if (graph == null) {
-			if (rm.orig.flags.M_EQUALS) return; // don't analyze equality methods
-			graph = compilation.genSsa(rm.getSpec(), 0);
+		if (rm.orig.flags.M_EQUALS) {
+			if (graph == null) genCodeForEquals(rm);
+			// Shortcut analysis of synthetic equals methods and just consider fields live.
+			getAndCompareAllFields(makeClass(rm.receiver));
+			return;
 		}
+		if (graph == null) graph = compilation.genSsa(rm.getSpec(), 0);
 		if (rm.spec != null) {
 			// analyze a polymorphic method
 			var polyOps = polyMap[rm.orig];
@@ -286,6 +300,14 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 				}
 			}
 		}
+	}
+	def genCodeForEquals(rm: RaMethod) {
+		var context = SsaContext.new(compiler, prog);
+		context.enterMethod(rm.orig);
+		var receiver = rm.orig.receiver, root = V3.getRootType(receiver);
+		var rootIc = oldIr.makeIrClass(root);
+		var ic = oldIr.getIrClass(receiver);
+		rm.orig.ssa = VariantComparatorGen.new(context, root, rootIc, ic, rm.orig).generate();
 	}
 	// analyze the values in a graph
 	def analyzeValues(graph: SsaGraph) {
@@ -311,19 +333,19 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 	// analyze an operator
 	def analyzeOp(op: SsaApplyOp, context: IrSpec) {
 		match (op.op.opcode) {
-			VariantEq => getEquality(mono(op.op.typeArgs[0], context), context);
-			OverloadedEq,
-			RefEq => getRefEquality(op, mono(op.op.typeArgs[0], context), context);
-			DefaultValue => {
-				var t = mono(op.op.typeArgs[0], context);
+			VariantEq(t) => 	analyzeEq(mono(t, context), context);
+			OverloadedEq(t) => 	analyzeRefEq(op, mono(t, context), context);
+			RefEq(t) => 		analyzeRefEq(op, mono(t, context), context);
+			DefaultValue(dt) => {
+				var t = mono(dt, context);
 				var v = prog.getDefaultValue(t);
 				analyzeValue(v);
 				if (defaultValues == null) defaultValues = TypeUtil.newTypeMap();
 				defaultValues[t] = v;
 			}
-			ArrayAlloc => allocation(makeType(mono(op.op.typeArgs[0], context)));
-			ArrayInit => {
-				var typ = mono(op.op.typeArgs[0], context);
+			ArrayAlloc(t) => allocation(makeType(mono(t, context)));
+			ArrayInit(t, _) => {
+				var typ = mono(t, context);
 				allocation(makeType(typ));
 				if (op.inputs != null) {
 					var inputs = op.inputs;
@@ -334,17 +356,27 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 					}
 				}
 			}
-			ClassAlloc(method) => {
-				var rm = opMethod(op, method, context);
-				if (rm != null) getMethod(op, rm);
-				allocation(makeType(mono(op.op.typeArgs[0], context)));
+			ClassAlloc(t) => {
+				allocation(makeType(mono(t, context)));
 			}
-			ClassGetVirtual(method) => getVirtual(closureMethod(opMethod(op, method, context)));
-			ClassGetMethod(method) => getMethod(op, closureMethod(opMethod(op, method, context)));
-			CreateClosure(method) => getMethod(op, closureMethod(opMethod(op, method, context)));
-			ClassGetField(field) => if (op.useList != null) getField(makeField(op, field, context));
-			VariantAlloc => {
-				var rc = RaClass.!(makeType(mono(op.op.typeArgs[0], context)));
+			ClassAllocWithDescriptor(t, _) => {
+				allocation(makeType(mono(t, context)));
+			}
+			SetDescriptorExtension(t) => {
+				var dt = mono(t, context);
+				if (ClassType.?(dt)) brandDescriptor(ClassType.!(dt));
+			}
+			ClassNew(spec) => {
+				var m = opMethod([spec.receiver], spec.asMethod(), context);
+				allocation(makeType(m.receiver));
+				getMethod(op, m);
+			}
+			ClassGetVirtual(spec) => getVirtual(closureMethod(opMethod(spec.typeArgs, spec.asMethod(), context)));
+			ClassGetMethod(spec) => getMethod(op, closureMethod(opMethod(spec.typeArgs, spec.asMethod(), context)));
+			CreateClosure(spec, _) => getMethod(op, closureMethod(opMethod(spec.typeArgs, spec.asMethod(), context)));
+			ClassGetField(t, field) => if (op.hasNonDebugUses()) getField(makeField(t, field, context));
+			VariantAlloc(t, _) => {
+				var rc = RaClass.!(makeType(mono(t, context)));
 				allocation(rc);
 				if (op.inputs.length == rc.fields.length) {
 					for (i < rc.orig.fields.length) {
@@ -359,25 +391,32 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 					}
 				}
 			}
-			VariantGetField(field) => if (op.useList != null) getField(makeField(op, field, context));
-			VariantGetVirtual(method) => getVirtual(closureMethod(opMethod(op, method, context)));
-			VariantGetMethod(method) => getMethod(op, closureMethod(opMethod(op, method, context)));
-			ComponentGetField(field) => if (op.useList != null) getField(makeField(op, field, context));
-			ClassInitField(field) => initField(op, makeField(op, field, context));
-			ClassSetField(field) => setField(op, makeField(op, field, context));
-			ComponentSetField(field) => setField(op, makeField(op, field, context));
-			CallMethod(method) => getMethod(op, opMethod(op, method, context));
-			CallClassMethod(method) => getMethod(op, opMethod(op, method, context));
-			CallClassVirtual(method) => getVirtual(opMethod(op, method, context));
-			CallVariantVirtual(method) => getVirtual(opMethod(op, method, context));
-			PtrAtObjectField(field) => if (op.useList != null) getPointerAtField(makeField(op, field, context), op, true);
-			PtrAtComponentField(field) => if (op.useList != null) getPointerAtField(makeField(op, field, context), op, true);
-			PtrAtUnboxedObjectField(specs) => if (op.useList != null) getPointerAtUnboxedField(op, specs, context);
-			PtrAtUnboxedComponentField(specs) => if (op.useList != null) getPointerAtUnboxedField(op, specs, context);
-			TypeSubsume, TypeCast => {
+			VariantGetField(t, field) => 			if (op.hasNonDebugUses()) getField(makeField(t, field, context));
+			VariantGetVirtual(spec) => 			getVirtual(closureMethod(opMethod(spec.typeArgs, spec.asMethod(), context)));
+			VariantGetMethod(spec) => 			getMethod(op, closureMethod(opMethod(spec.typeArgs, spec.asMethod(), context)));
+			ComponentGetField(t, field) => 			if (op.hasNonDebugUses()) getField(makeField(t, field, context));
+			ClassInitField(t, field) => 			initField(op, makeField(t, field, context));
+			ClassSetField(t, field) => 			setField(op, makeField(t, field, context));
+			ComponentSetField(t, field) => 			setField(op, makeField(t, field, context));
+			CallMethod(spec) => 				getMethod(op, opMethod(spec.typeArgs, spec.asMethod(), context));
+			CallClassMethod(spec) => 			getMethod(op, opMethod(spec.typeArgs, spec.asMethod(), context));
+			CallClassVirtual(spec) => 			getVirtual(opMethod(spec.typeArgs, spec.asMethod(), context));
+			CallVariantVirtual(spec) => 			getVirtual(opMethod(spec.typeArgs, spec.asMethod(), context));
+			PtrAtObjectField(t, field, _) => 		if (op.hasNonDebugUses()) getPointerAtField(makeField(t, field, context), op, true);
+			PtrAtComponentField(t, field, _) => 		if (op.hasNonDebugUses()) getPointerAtField(makeField(t, field, context), op, true);
+			PtrAtUnboxedObjectField(t, specs, _) => 	if (op.hasNonDebugUses()) getPointerAtUnboxedField(op, t, specs, context);
+			PtrAtUnboxedComponentField(t, specs, _) => 	if (op.hasNonDebugUses()) getPointerAtUnboxedField(op, t, specs, context);
+			TypeSubsume(from, to) => {
 				if (compiler.NormConfig.WrapFuncTypeSubsume) {
-					var ft = mono(op.op.typeArgs[0], context);
-					var tt = mono(op.op.typeArgs[1], context);
+					var ft = mono(from, context);
+					var tt = mono(to, context);
+					return getTypeCast(op, ft, tt);
+				}
+			}
+			TypeCast(_, from, to) => {
+				if (compiler.NormConfig.WrapFuncTypeSubsume) {
+					var ft = mono(from, context);
+					var tt = mono(to, context);
 					return getTypeCast(op, ft, tt);
 				}
 			}
@@ -431,9 +470,7 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 						if (CLOptions.PRINT_WRAP_EXTRA.get()) {
 							FunctionWrapping.printWrap().puts("getFuncTypeCast: first arg is CreateClosure").outln();
 						}
-						var opcode = Opcode.CreateClosure.!(sa.op.opcode);
-						var meth = opcode.method;
-						var spec = V3Op.extractIrSpec(sa.op, opcode.method);
+						var spec = Opcode.CreateClosure.!(sa.op.opcode).spec;
 						if (prog.wrappers != null) prog.wrappers.genWrappedFunctionRaMethod(this, ft, tt, spec, null);
 						return;
 					}
@@ -450,7 +487,7 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 				if (fts.length != tts.length) return;  // cast will always fail
 				for (i < fts.length) getTypeCast(op, fts[i], tts[i]);
 			}
-			FUNCREF, CLOSURE => getFuncTypeCast(op, ft, tt);
+			FUNCREF, CLOSURE => if (ft != Null.TYPE) getFuncTypeCast(op, ft, tt);
 			_ => ;
 		}
 	}
@@ -460,7 +497,7 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 		return m;
 	}
 	// analyze an equality comparison
-	def getEquality(t: Type, context: IrSpec) {
+	def analyzeEq(t: Type, context: IrSpec) {
 		match (t.typeCon.kind) {
 			CLASS => {
 				var rc = makeClass(t);
@@ -472,22 +509,22 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 				}
 			}
 			VARIANT => {
-				var rc = generateVariantEquals(t);
-				// Set equality on all live subtypes and mark all fields as read
+				var rc = makeClass(t);
+				// Set equality on all live subtypes
 				if (!rc.setFact(RaFact.RC_EQUALITY)) {
-					getAndCompareAllFields(rc);
 					for (l = rc.subtypes; l != null; l = l.tail) {
-						if (!l.head.setFact(RaFact.RC_EQUALITY)) getAndCompareAllFields(l.head);
+						rc.raFacts |= RaFact.RC_EQUALITY;
 					}
 				}
-				var rm = makeMethod([rc.oldType], rc.orig.methods[IrUtil.EQUALS_METHOD_INDEX], context);
+				var meth = rc.orig.methods[IrUtil.EQUALS_METHOD_INDEX];
+				if (meth == null) meth = makeVariantEqualsMethod(rc);
+				var rm = makeMethod([rc.oldType], meth, context);
 				getVirtual(rm);
 			}
-			_ => for (l = t.nested; l != null; l = l.tail) getEquality(l.head, context);
+			_ => for (l = t.nested; l != null; l = l.tail) analyzeEq(l.head, context);
 		}
 	}
-	// analyze a reference equality comparison
-	def getRefEquality(op: SsaApplyOp, t: Type, context: IrSpec) {
+	def analyzeRefEq(op: SsaApplyOp, t: Type, context: IrSpec) {
 		if (compiler.NormConfig.WrapFuncTypeSubsume &&
 		    (t.typeCon.kind == Kind.CLOSURE || t.typeCon.kind == Kind.FUNCREF)) {
 			var x = op.inputs[0].dest;
@@ -502,9 +539,8 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 			else if (yconst && (SsaConst.!(y).val == null)) { }
 			else if (prog.wrappers != null) prog.wrappers.requestUnmapper(t);
 		}
-		getEquality(t, context);
+		analyzeEq(t, context);
 	}
-	// analyze an access of a field
 	def analyzeGetField(receiver: RaClass, rf: RaField) {
 		for (t = receiver.subtypes; t != null; t = t.tail) { // for all live subtypes
 			for (l = t.head.instances; l != null; l = l.tail) { // for all instances
@@ -548,7 +584,7 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 		for (f in rc.orig.fields) {
 			var rf = makeField2(rc, f);
 			getField(rf);
-			getEquality(if(rf.fieldType == null, f.fieldType, rf.fieldType), null);
+			analyzeEq(if(rf.fieldType == null, f.fieldType, rf.fieldType), null);
 		}
 	}
 	def pointedAtTypeLegal(t: Type) -> bool {
@@ -558,6 +594,7 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 			x: ClassType => return !x.classDecl.isUnboxed();
 			x: PointerType => return true;
 			x: ArrayType => return true;
+			x: AnyRefType => return true;
 			// x: TupleType => return true;	// add when handled
 		}
 		return false;
@@ -572,16 +609,16 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 				ERROR.addError(op.source.range, null, "TypeError", msg);
 			}
 		}
-		// Treat the field as both read and written, with unknown values
+		// Treat the field as both read and written, with unknown values, and retain so it won't be deleted.
 		getField(rf);
-		rf.raFacts |= RaFact.RF_WRITTEN;
+		rf.raFacts |= RaFact.RF_WRITTEN | RaFact.RF_RETAIN;
 		var none: Fact.set;
 		rf.writeFacts = none;
 		rf.setFact(RaFact.RF_VAL_MANY);
 	}
-	def getPointerAtUnboxedField(op: SsaApplyOp, specs: List<IrField>, context: IrSpec) {
+	def getPointerAtUnboxedField(op: SsaApplyOp, t: Type, specs: List<IrField>, context: IrSpec) {
 		var prevType: Type;
-		prevType = if(specs != null, mono(op.op.typeArgs[0], context));
+		prevType = if(specs != null, mono(t, context));
 		for (l = specs; l != null; l = l.tail) {
 			var fld = l.head;
 			var rf = makeField3(prevType, fld, context);
@@ -614,14 +651,13 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 			rf.initFacts = rf.initFacts & val.facts & Facts.V_FACTS;
 		}
 	}
-	def makeField(op: SsaApplyOp, f: IrField, context: IrSpec) -> RaField {
+	def makeField(t: Type, f: IrField, context: IrSpec) -> RaField {
 		var rf = f.raField;
 		if (rf != null) return rf;
 		// try to make a simple field first
 		var receiver = f.receiver;
 		if (!receiver.open()) return makeSimpleField(makeClass(receiver), f);
-		// get polymorphic receiver type from operator
-		receiver = mono(op.op.typeArgs[0], context);
+		receiver = mono(t, context);
 		return makePolyField(makeClass(receiver), f);
 	}
 	def makeSimpleField(raType: RaClass, f: IrField) -> RaField {
@@ -661,9 +697,9 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 		}
 		return rf;
 	}
-	def opMethod(op: SsaApplyOp, m: IrMethod, context: IrSpec) -> RaMethod {
+	def opMethod(typeArgs: Array<Type>, m: IrMethod, context: IrSpec) -> RaMethod {
 		if (m == null) return null;
-		var rm = makeMethod(op.op.typeArgs, m, context);
+		var rm = makeMethod(typeArgs, m, context);
 		return rm;
 	}
 	def makeMethod(typeArgs: Array<Type>, m: IrMethod, context: IrSpec) -> RaMethod {
@@ -712,11 +748,11 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 				raType = at;
 			}
 			VARIANT => {
+				// XXX: factor out commonality with CLASS below
+				var superType = V3.getSuperType(t);
+				var parent = if(superType != null, makeClass(superType));
 				var ic = oldIr.makeIrClass(t);
-				var superType = V3.getSuperType(t), parent: RaClass;
-				if (superType != null) {
-					parent = makeClass(superType);
-				}
+				if (ic == null) ic = IrClass.new(t, null, null, [], []);
 				var rc = newRaClass(t, ic, parent);
 				rc.raFacts |= RaFact.RC_VARIANT;
 				raType = rc;
@@ -738,6 +774,11 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 	}
 	def newRaClass(oldType: Type, ic: IrClass, parent: RaClass) -> RaClass {
 		var rc = RaClass.new(oldType, ic, parent);
+		if (forceDescriptorExtensions && parent == null && ic != null) {
+			// Brand every hierarchy; retention is deferred until the class is registered.
+			if (ic.flags.C_IS_DESCRIPTOR) rc.raFacts |= RaFact.RC_DESC_SLOTS;
+			if (ic.flags.C_HAS_DESCRIPTOR) queue.add(useDescriptorHeader, rc);
+		}
 		classes.put(rc);
 		return rc;
 	}
@@ -748,8 +789,7 @@ class ReachabilityAnalyzer(compilation: Compilation) {
 // Base class which contains facts for all types of entities during analysis
 class RaItem {
 	var raFacts: RaFact.set;
-	// sets the given fact bit; returns true if the fact was already set
-	def setFact(fact: RaFact.set) -> bool {
+	def setFact(fact: RaFact.set) -> bool { // return true if the fact was already set
 		if ((raFacts & fact) == NONE) {
 			raFacts = raFacts | fact;
 			return false;
@@ -780,8 +820,9 @@ class RaClass extends RaType {
 	var newIrType: Type;
 
 	var variantNorm: VariantNorm;		// non-null for flattened variants
+	var sourceTagTable: Record;
 	var variantFields: Array<VariantField>;
-	var origFieldTypes: Array<Type>;
+	var origIndicesDone: bool;
 
 	new(oldType: Type, orig, parent) super(oldType) {
 		newIrType = oldType;
@@ -826,11 +867,11 @@ class RaClass extends RaType {
 		return null;
 	}
 	def findRaMethod(rm: RaMethod) -> RaMethod {
-		return findMethod(rm.orig.index, if(rm.spec == null, MONO_TYPEARGS, rm.spec.typeArgs));
+		return findMethod(rm.orig.index, if(rm.spec == null, [Type.!(MachModule.getAnyRefType())], rm.spec.typeArgs));
 	}
 	def replaceRaMethod(rm: RaMethod, rmNew: RaMethod) {
 		var index = rm.orig.index;
-		var typeArgs = if(rm.spec == null, MONO_TYPEARGS, rm.spec.typeArgs);
+		var typeArgs = if(rm.spec == null, [Type.!(MachModule.getAnyRefType())], rm.spec.typeArgs);
 		if (index >= methods.length) return;
 		var prevs: List<RaMethod>;
 		for (l = methods[index]; l != null; l = l.tail) {
@@ -865,6 +906,28 @@ class RaClass extends RaType {
 		return true;
 	}
 	def isUnboxed() -> bool { return variantNorm != null; }
+	def root() -> RaClass {
+		var r = this;
+		while (r.parent != null) r = r.parent;
+		return r;
+	}
+	def render(buf: StringBuilder) -> StringBuilder {
+		return oldType.render(buf);
+	}
+	def visitChildrenPreOrder(f: RaClass -> void) {
+		for (l = children; l != null; l = l.tail) {
+			f(l.head);
+			l.head.visitChildrenPreOrder(f);
+		}
+	}
+	// The representation tag of this case, and the (exclusive) limit of the tags of its live subtypes.
+	def tagValue() -> int { return minClassId - root().minClassId; }
+	def tagLimit() -> int { return maxClassId - root().minClassId; }
+	def getTagType() -> PrimType {
+		var numTags = maxClassId - minClassId;
+		if (numTags <= 1) return Int.getType(false, 1); // TODO: use Void.TYPE
+		return Int.getType(false, Ints.log2Ceil(u32.!(numTags)));
+	}
 }
 // Tracks instances of an array type.
 class RaArray extends RaType {
@@ -897,7 +960,7 @@ class RaField(receiver: Type, orig: IrField, fieldType: Type) extends RaItem {
 		// add a value to the set for this field
                 var count = countVals(raFacts);
 		if (count == 1) {
-			if (!Values.equal(val, v)) raFacts |= RaFact.RF_VAL_MANY;
+			if (!Values.identical(val, v)) raFacts |= RaFact.RF_VAL_MANY;
 		} else if (count == 0) {
 			raFacts |= RaFact.RF_VAL_ONE;
 			val = v;
@@ -915,7 +978,7 @@ class RaField(receiver: Type, orig: IrField, fieldType: Type) extends RaItem {
 		if (count == 1) {
 			if (f.RF_INIT) return true; // initialized and a value
 			if (!f.RF_WRITTEN) return true; // a value and never written
-			if (Values.equal(val, null)) return true; // always written null
+			if (Values.isZero(val)) return true; // always written null
 		} else if (count == 0 && (f & (RaFact.RF_WRITTEN | RaFact.RF_INIT)) == NONE) {
 			return true; // neither written nor initialized, nor any values
 		}
@@ -987,22 +1050,25 @@ class RaTarget extends Target("ra") {
 	}
 }
 // Generates the comparator method for a (polymorphic) variant type.
-class VariantComparatorGen(context: SsaContext, root: IrClass, receiver: IrClass, method: IrMethod) {
-	def numCases = V3.classDecl(root.ctype).cases.length;
+class VariantComparatorGen(context: SsaContext, root: Type, rootIc: IrClass, receiver: IrClass, method: IrMethod) {
+	def numCases = rootIc.maxClassId - rootIc.minClassId + 1; // TODO: inclusive before normalization, exclusive after!
 	var graph: SsaGraph;
 	var p0: SsaInstr, p1: SsaInstr;
 	def generate() -> SsaGraph {
 		context.enterMethod(method);
 
-		var tag = V3.classDecl(receiver.ctype).variantTag;
+		var decl = V3.classDecl(receiver.ctype), tag = decl.minTag;
 		var params = Array<SsaParam>.new(2);
 		p0 = params[0] = SsaParam.new(0, receiver.ctype);
-		p1 = params[1] = SsaParam.new(1, root.ctype);
-		if (tag > 0) p0.facts |= Fact.V_NON_ZERO;
+		p1 = params[1] = SsaParam.new(1, root);
+		if (decl.isVariantCase()) p0.facts |= Fact.V_NON_ZERO; // TODO: is this still correct?
 		method.ssa = context.graph = graph = SsaGraph.new(params, Bool.TYPE);
 
-		if (tag == -1) genCompareTag();
-		else genCompareFields(tag);
+		if (decl.isVariantCase()) {
+			genCompareFields();
+		} else {
+			genCompareTag();
+		}
 
 		context.printSsa("Generated");
 		return graph;
@@ -1011,7 +1077,7 @@ class VariantComparatorGen(context: SsaContext, root: IrClass, receiver: IrClass
 		var b = newBuilder(graph.startBlock);
 		var cmp: SsaInstr;
 		if (numCases > 1) {
-			var op = V3Op.newVariantGetTag(root.ctype);
+			var op = Opcode.VariantGetRepTag(ClassType.!(root)).op();
 			var t0 = b.addApply(null, op, [p0]);
 			var t1 = b.addApply(null, op, [p1]);
 			cmp = b.opEqual(op.sig.returnType(), t0, t1);
@@ -1020,29 +1086,33 @@ class VariantComparatorGen(context: SsaContext, root: IrClass, receiver: IrClass
 		}
 		b.addReturn([cmp]);
 	}
-	def genCompareFields(tag: int) {
+	def genCompareFields() {
 		var b = newBuilder(graph.startBlock);
 
-		var tblock = SsaBlock.new(), fblock = SsaBlock.new();
-		b.addIf(b.pure(V3Op.newRefEq(root.ctype), [p0, p1]), tblock, fblock);
-		addReturnBool(tblock, true);
-		b = newBuilder(fblock);
+		// The reference identity fastpath only applies if equality is reflexive.
+		if (!hasNonReflexiveEquality(receiver.ctype, null)) {
+			var tblock = SsaBlock.new(), fblock = SsaBlock.new();
+			b.addIf(b.pure(Opcode.RefEq(root).op(), [p0, p1]), tblock, fblock);
+			addReturnBool(tblock, true);
+			b = newBuilder(fblock);
+		}
 
 		var falseBlock = SsaBlock.new();
 		addReturnBool(falseBlock, false);
 
 		if (numCases > 1) { // tag comparison only necessary if more than 1 case
-			var op = V3Op.newVariantGetTag(root.ctype);
+			var op = Opcode.VariantGetRepTag(ClassType.!(root)).op();
+			var repTag = b.addApply(null, Opcode.VariantRepTag(ClassType.!(receiver.ctype)).op(), []);
 			var get = b.addApply(null, op, [p1]);
 			get.facts |= Fact.O_NO_NULL_CHECK;
-			var cmp = b.opEqual(op.sig.returnType(), get, graph.intConst(tag));
+			var cmp = b.opEqual(op.sig.returnType(), get, repTag);
 
 			var eqTag = SsaBlock.new();
 			b.addIf(cmp, eqTag, falseBlock);
 			b = newBuilder(eqTag);
 		}
-		if (root.ctype != receiver.ctype) {
-			p1 = b.pure(V3Op.newTypeSubsume(root.ctype, receiver.ctype), [p1]); // downcast is safe because of tag check
+		if (root != receiver.ctype) {
+			p1 = b.pure(Opcode.TypeSubsume(root, receiver.ctype).op(), [p1]); // downcast is safe because of tag check
 			p1.setFact(Fact.O_NO_NULL_CHECK | Fact.V_NON_ZERO);
 		}
 		genFieldComparisons(b, falseBlock);
@@ -1066,6 +1136,36 @@ class VariantComparatorGen(context: SsaContext, root: IrClass, receiver: IrClass
 			b = newBuilder(cont);
 		}
 		b.addReturn([graph.trueConst()]);
+	}
+	// Returns {true} if two values of type {ctype} that are the same reference can still
+	// compare unequal, i.e. {ctype} transitively contains a float, which is not equal to
+	// itself when it is NaN. A type parameter is assumed to be such a type, since the code
+	// generated for it is shared by all instantiations.
+	private def hasNonReflexiveEquality(ctype: Type, seen: List<Type>) -> bool {
+		match (ctype.typeCon.kind) {
+			FLOAT, TYPE_PARAM, TYPE_VAR => return true;
+			TUPLE => {
+				for (l = ctype.nested; l != null; l = l.tail) {
+					if (hasNonReflexiveEquality(l.head, seen)) return true;
+				}
+			}
+			VARIANT => {
+				var root = V3.getRootType(ctype);
+				for (l = seen; l != null; l = l.tail) if (l.head == root) return false;
+				seen = List.new(root, seen);
+				if (fieldsNonReflexive(root, seen)) return true;	// data type declares its own fields
+				for (c in ClassType.!(root).classDecl.cases) {
+					if (fieldsNonReflexive(V3.getSyntheticVariantType(root, c), seen)) return true;
+				}
+			}
+			_ => ;
+		}
+		return false;
+	}
+	private def fieldsNonReflexive(ctype: Type, seen: List<Type>) -> bool {
+		var ic = context.prog.ir.makeIrClass(ctype);
+		for (f in ic.fields) if (hasNonReflexiveEquality(f.fieldType, seen)) return true;
+		return false;
 	}
 	def newBuilder(block: SsaBlock) -> SsaBuilder {
 		return SsaBuilder.new(context, graph, block);
@@ -1148,9 +1248,6 @@ class DeadCodeAnalyzer(ra: ReachabilityAnalyzer) {
 		for (f in ic.fields) {
 			if (f.facts.X_LIVE) markMember(f);
 		}
-//TODO		for (m in ic.methods) {
-//			if (m != null && m.ssa != null) markMember(m);
-//		}
 	}
 	def processType(t: Type, tn: RaType) {
 		if (!RaClass.?(tn)) return;

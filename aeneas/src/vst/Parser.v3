@@ -104,6 +104,8 @@ component Parser {
 		var p = ParserState.new(file, ERROR, skipToNextToken, typeCache);
 		p.enableFunExprs = CLOptions.FUN_EXPRS.get();
 		p.enableSimpleBodies = CLOptions.SIMPLE_BODIES.get();
+		p.enableOpenTypes = CLOptions.OPEN_TYPES.get();
+		p.enableDescriptors = CLOptions.DESCRIPTORS.get();
 
 		file.input = input;
 		file.lineEnds = p.lineEnds;
@@ -187,12 +189,26 @@ component Parser {
 			var args = parseTupleExpr(p);
 			superclause = SuperClause.new(args.point(), args);
 		}
+		var descriptorInfo = if(p.enableDescriptors, parseDescriptorInfo(p));
 		var repHints = parseRepHints(p);
 		var members = parseMembers(p, false);
 		var decl = VstClass.new(isPrivate, id.name, id.list(), params, parent, superclause, members);
 		decl.repHints = repHints;
+		decl.descriptorInfo = descriptorInfo;
 		file.classes.put(decl);
 		return true;
+	}
+	def parseDescriptorInfo(p: ParserState) -> DescriptorInfo {
+		var info: DescriptorInfo;
+		if (optKeyword(p, "descriptor") != null) {
+			if (info == null) info = DescriptorInfo.new();
+			info.descriptorTypeRef = parseTypeRef(p);
+		}
+		if (optKeyword(p, "describes") != null) {
+			if (info == null) info = DescriptorInfo.new();
+			info.describesTypeRef = parseTypeRef(p);
+		}
+		return info;
 	}
 	def parseComponent(p: ParserState, file: VstFile, isPrivate: bool, isThread: bool) -> bool {
 		var id = parseIdentVoid(p).name;
@@ -203,8 +219,14 @@ component Parser {
 	}
 	def parseVariant(p: ParserState, file: VstFile, isPrivate: bool) -> bool {
 		var id = parseIdent(p, parseTypeParam);
-		var params = parseOptionalParams(p, parseVariantCaseParam);
-		var desugar = VariantDesugaring.new(isPrivate, id, params);
+		var params = parseOptionalParams(p, parseClassParam);
+		var parent: TypeRef;
+		var ext = optKeyword(p, "extends");
+		if (ext != null) {
+			if (!p.enableOpenTypes) p.errorAt(ext.rangeOf(7), "extending a variant type requires the -open-types flag");
+			else parent = parseTypeRef(p);
+		}
+		var desugar = VariantDesugaring.new(isPrivate, id, params, parent);
 		var repHints = parseRepHints(p);
 		var decl = desugar.synthesizeTopLevelClass(parseVariantCases(p, desugar));
 		decl.repHints = repHints;
@@ -358,6 +380,26 @@ component Parser {
 			}
 			'c' => if ((kw = optKeyword(p, "case")) != null) {
 				if (desugar.params != null) p.errorAt(kw.rangeOf(4), "data type declared with parameters cannot have cases");
+				if (p.curByte == '_' && !Char.isIdentMiddle(p.peek(1))) {
+					// case _  (default case)
+					if (!p.enableOpenTypes) p.errorAt(kw.rangeOf(4), "open variant types requires the -open-types flag");
+					var ut = p.token(1);
+					var uid = VstIdent<void>.new(ut, 0, null);
+					var members: List<VstMember>;
+					var repHints = parseRepHints(p);
+					if (p.curByte == ';') p.advance1();
+					else members = parseMembers(p, false);
+					for (l = members; l != null; l = l.tail) {
+						match (l.head) {
+							x: VstNew => p.errorAt(x.token.range(), "'new' not allowed in default case '_'");
+							x: VstField => p.errorAt(x.token.range(), "'var' not allowed in default case '_'");
+						}
+					}
+					var decl = desugar.synthesizeVariantCaseMember(uid, null, members);
+					decl.repHints = repHints;
+					decl.decl.repHints = repHints;
+					return List.new(decl, prev);
+				}
 				var id = parseIdentVoid(p);
 				var params = parseOptionalParams(p, parseVariantCaseParam);
 				var members: List<VstMember>;
@@ -717,24 +759,22 @@ component Parser {
 		if (start != null) {
 			var key = parseControlExpr(p);
 			var list = parseList(0, p, '{', NONE, '}', parseMatchCase);
-			var stmt = MatchStmt.new(start, key, list);
-			var default = optKeyword(p, "else");
-			if (default != null) stmt.defcase = MatchCase.new(default, null, parseStmt(p));
-			return stmt;
+			var default = optKeywordToken(p, "else");
+			if (default != null) {
+				var stmt = parseStmt(p);
+				var pat = MatchPattern.new(null, null);
+				pat.vdecl = VarDecl.new(default, null, null);
+				pat.isDefault = true;
+				var c = MatchCase.new(VstList.new(default.range(), List.new(pat, null)), stmt);
+				var r = list.src;
+				var nl = List.new(c, Lists.reverse(list.list));
+				list = VstList.new(r, Lists.reverse(nl));
+			}
+			return MatchStmt.new(start, key, list);
 		}
 		return parseExprStmt(p);
 	}
 	def parseMatchCase(p: ParserState) -> MatchCase {
-		if (p.curByte == '_') {
-			if (Char.isIdentMiddle(p.peek(1))) {
-				p.error("default match case expected");
-				return null;
-			}
-			var default = p.token(1);
-			p.reqN("=>");
-			var stmt = parseStmt(p);
-			return MatchCase.new(default, null, stmt);
-		}
 		var start = p.point();
 		var list: List<MatchPattern>;
 		var range: FileRange;
@@ -766,7 +806,7 @@ component Parser {
 			}
 		}
 		var stmt = parseStmt(p);
-		return MatchCase.new(null, VstList.new(range, Lists.reverse(list)), stmt);
+		return MatchCase.new(VstList.new(range, Lists.reverse(list)), stmt);
 	}
 	def parseMatchPattern(p: ParserState) -> MatchPattern {
 		var expr: Expr;
@@ -779,6 +819,14 @@ component Parser {
 			expr = parseNumber(p);
 		} else if (Char.isDecimal(ch)) {
 			expr = parseNumber(p);
+		} else if (ch == '_') {
+			var default = parseUnderscore(p, "default match pattern expected");
+			if (default != null) {
+				var pat = MatchPattern.new(null, null);
+				pat.vdecl = VarDecl.new(default, null, null);
+				pat.isDefault = true;
+				return pat;
+			}
 		} else {
 			p.error("match pattern expected");
 		}
@@ -797,6 +845,16 @@ component Parser {
 		}
 		return expr;
 	}
+	def parseUnderscore(p: ParserState, msg: string) -> Token {
+		if (p.curByte == '_') {
+			if (Char.isIdentMiddle(p.peek(1))) {
+				p.error(msg);
+				return null;
+			}
+			return p.token(1);
+		}
+		return null;
+	}
 	def parseIdMatchPattern(p: ParserState) -> MatchPattern {
 		var id = parseIdentCommon(p, parseTypeRef);
 		var lit: Literal;
@@ -809,9 +867,18 @@ component Parser {
 		if (p.curByte == ':') {
 			p.advance1();
 			var pat = MatchPattern.new(VarExpr.new(null, null, id), null);
-			pat.vdecl = VarDecl.new(id.name, parseTypeRef(p), null);
-			pat.vdecl.isReadOnly = true;
-			return pat;
+			var default = parseUnderscore(p, "default type expected");
+			if (default != null) {
+				pat.vdecl = VarDecl.new(id.name, null, null);
+				pat.vdecl.isReadOnly = true;
+				pat.isDefault = true;
+				return pat;
+			} else {
+				var tref = parseTypeRef(p);
+				pat.vdecl = VarDecl.new(id.name, tref, null);
+				pat.vdecl.isReadOnly = true;
+				return pat;
+			}
 		}
 		var expr = parseDottedVarExpr(p, id);
 		var params = if(p.curByte == '(', Parser.parseList(0, p, '(', Parser.COMMA, ')', parseMatchParam));
@@ -1214,6 +1281,11 @@ component Parser {
 			if (p.curByte == sepByte) {
 				// separator character
 				p.advance1();
+				if (endDelim != NONE && p.curByte == endDelim) {
+					// trailing separator just before the end delimiter
+					range = eatEnd(p, start);
+					break;
+				}
 			} else {
 				var msg = Strings.format2("\'%c\' or \'%c\' expected", sepByte, endDelim);
 				p.error(msg);
@@ -1291,11 +1363,11 @@ component Parser {
 			'=' => if (p.peek(1) == '=') op = V3Infix.EqEq;
 			'!' => if (p.peek(1) == '=') op = V3Infix.NotEq;
 			'|' => {
-				if (p.peek(1) == '|') return boundOp(p, V3Infix.OrOr, V3Op.opBoolOr);
+				if (p.peek(1) == '|') return boundOp(p, V3Infix.OrOr, Opcode.BoolOr.op());
 				op = V3Infix.Or;
 			}
 			'&' => {
-				if (p.peek(1) == '&') return boundOp(p, V3Infix.AndAnd, V3Op.opBoolAnd);
+				if (p.peek(1) == '&') return boundOp(p, V3Infix.AndAnd, Opcodes.opBoolAnd);
 				op = V3Infix.And;
 			}
 			'<' => {
@@ -1348,6 +1420,16 @@ component Parser {
 		var pt = FilePoint.new(p.fileName, p.curLine, p.curCol);
 		p.advance(kw.length);
 		return pt;
+	}
+	def optKeywordToken(p: ParserState, kw: string) -> Token {
+		if (p.curByte != kw[0]) return null;
+		var i = p.curPos, d = p.input, max = i + kw.length;
+		if (max > d.length) return null;
+		for (j < kw.length) {
+			if (d[i + j] != kw[j]) return null;
+		}
+		if (max < d.length && Char.isIdentMiddle(d[max])) return null;
+		return p.token(kw.length);
 	}
 	def term1(p: ParserState, start: FilePoint, ch: byte) -> FileRange {
 		var endLine = p.curLine;
@@ -1505,9 +1587,9 @@ class VarDefParser(isPrivate: bool, writability: Writability) {
 		if (p.curByte == '(' || id.params != null) {
 			if (writability == Writability.PRIVATE_WRITEABLE) p.error("invalid access modifiers for method declaration");
 			var params = Parser.parseTypedMethodParams(p);
-			var t = Parser.parseReturnTypeAndBody(p, true);
-			var m = VstMethod.new(isPrivate, id.name, id.list(), VstFunc.new(params, t.0, t.1));
-			m.repHints = t.2;
+			var rt = Parser.parseReturnTypeAndBody(p, true);
+			var m = VstMethod.new(isPrivate, id.name, id.list(), VstFunc.new(params, rt.0, rt.1));
+			m.repHints = rt.2;
 			m.importName = importName;
 			return List.new(m, prev);
 		}

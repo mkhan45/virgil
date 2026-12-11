@@ -330,21 +330,19 @@ public class V3S_System {
     }
 
     public static boolean query_ul2f(long v) {
-	if (v == U64_MAX || v == LONG_MAX) return false;
 	if (v < 0) {
 	    if ((v & 1) != 0) return false;
 	    v >>>= 1;
 	}
-	return v == (long)(float)v;
+	return v != LONG_MAX && v == (long)(float)v;
     }
 
     public static boolean query_ul2d(long v) {
-	if (v == U64_MAX || v == LONG_MAX) return false;
 	if (v < 0) {
 	    if ((v & 1) != 0) return false;
 	    v >>>= 1;
 	}
-	return v == (long)(double)v;
+	return v != LONG_MAX && v == (long)(double)v;
     }
 
     public static boolean query_d2f(double v) {
@@ -578,7 +576,7 @@ public class V3S_System {
     }
 
     public static double readBytesDouble_be(byte[] bytes, int offset, int staticOffset) {
-        long bits = V3S_System.readBytes8(bytes, offset, staticOffset);
+        long bits = V3S_System.readBytes8_be(bytes, offset, staticOffset);
         return Double.longBitsToDouble(bits);
     }
 
@@ -693,7 +691,7 @@ public class V3S_System {
         int fullOffset = offset + staticOffset;
         bytes[fullOffset + 5] = (byte)value;
         bytes[fullOffset + 4] = (byte)(value >> 8);
-        bytes[fullOffset + 2] = (byte)(value >> 16);
+        bytes[fullOffset + 3] = (byte)(value >> 16);
         bytes[fullOffset + 2] = (byte)(value >> 24);
         bytes[fullOffset + 1] = (byte)(value >> 32);
         bytes[fullOffset + 0] = (byte)(value >> 40);

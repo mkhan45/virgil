@@ -46,6 +46,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 	var recordDirectCalls: bool;
 	var directCallTargets: List<IrSpec>;
 	var directCallBlocks: List<SsaBlock>;
+	var opt: SsaOptimizer;			// if non-null, optimizes instructions as they are added
 
 	new(context, opBuilder) {
 		var params = Array<SsaParam>.new(func.numParams);
@@ -82,7 +83,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 			Lists.apply(func.params.list, initialEnv.addNewVarDecl);
 			if (VstNew.?(meth)) addConstructorCode(VstNew.!(meth), initialEnv);
 			func.body.accept(this, initialEnv);
-			if (!initialEnv.end) {
+			if (!initialEnv.end()) {
 				// add an appropriate return
 				if (func.returnThis) initialEnv.addReturn([getThisParam()]);
 				else initialEnv.addReturn([graph.nop()]);
@@ -173,9 +174,9 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 	def visitIf(stmt: IfStmt, env: VstSsaEnv) -> SsaInstr {
 		// translate an if statement into control flow
 		var cond = env.genExpr(stmt.cond);
-		if (env.end) return null; // condition ended the block somehow
+		if (env.end()) return null; // condition ended the block somehow
 		if (context.compiler.VstBranchOpt && SsaConst.?(cond)) {
-			if (cond.unbox<bool>()) {
+			if (V3.unboxBool(SsaConst.!(cond).val)) {
 				// fold a branch that is always true
 				env.genStmt(stmt.tbranch);
 				return null;
@@ -218,7 +219,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 		var header = loopStart.block;
 		var loopEnv = loopStart.startLoop(env, stmt.loopNum);
 		var cond = loopEnv.genExpr(stmt.cond);
-		if (loopEnv.end) return null; // condition ended the block somehow
+		if (loopEnv.end()) return null; // condition ended the block somehow
 		if (context.compiler.VstBranchOpt && Ssa.isFalseConst(cond)) {
 			// this is not a loop at all; skip the body
 			return loopFallThru(env, loopEnv);
@@ -254,7 +255,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 		var arrayType = stmt.expr.exactType;
 		if (EnumType.?(arrayType)) return genEnumIteration(stmt, EnumType.!(arrayType), env);
 		var arrayExpr = env.genExpr(stmt.expr);
-		if (env.end) return null; // expression generated a throw
+		if (env.end()) return null; // expression generated a throw
 		if (EnumSetType.?(arrayType)) return genEnumSetIteration(stmt, EnumSetType.!(arrayType), arrayExpr, env);
 
 		env[stmt.loopVar] = graph.zeroConst();
@@ -344,14 +345,22 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 	}
 	def genEnumSetIteration(stmt: ForeachStmt, tc: EnumSetType, set: SsaInstr, env: VstSsaEnv) -> SsaInstr {
 		// TODO: desugar and use genThreePartFor
-		// XXX: shift the set down by a bit each iteration and terminate when zero
-		env[stmt.loopVar] = graph.zeroConst();
+		// Iterate over the set itself: shift the remaining set down by one bit each
+		// iteration and terminate when it becomes zero (early exit for sparse sets).
+		var it = tc.repType;
 		// XXX: it's a hack to use a VarDecl in the nonSsaVars array
+		// The internal index variable, typed as int.
+		env[stmt.loopVar] = graph.zeroConst();
 		var varDecl = VarDecl.new(null, null, null);
 		varDecl.vtype = Int.TYPE;
 		varDecl.ssa = stmt.loopVar;
 		nonSsaVars[stmt.loopVar.index] = varDecl;
-		var limitExpr = graph.intConst(tc.repType.width);
+		// The internal variable holding the remaining set, typed as the representation type.
+		env[stmt.loopVar2] = set;
+		var setDecl = VarDecl.new(null, null, null);
+		setDecl.vtype = it;
+		setDecl.ssa = stmt.loopVar2;
+		nonSsaVars[stmt.loopVar2.index] = setDecl;
 		env.at(exprSource(stmt.expr));
 
 		var loopCond = VstSsaMerge.new(this);   // merge point for start of loop
@@ -361,36 +370,41 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 		var loopEnv = loopCond.startLoop(env, stmt.loopNum);
 		loopEnv.loopStart = loopUpdate;
 		loopEnv.loopEnd = loopEnd;
-		// add the loop control expression
-		var cond = loopEnv.opIntLt(loopEnv[stmt.loopVar], limitExpr);
+		// add the loop control expression; exit the loop when the remaining set is empty
+		var done = loopEnv.add(it.opEq(), [loopEnv[stmt.loopVar2], graph.nullConst(it)], Facts.NONE);
 
 		var testEnv = loopEnv.split();
-		loopEnv.addIf(cond, testEnv.block, loopEnv.loopEnd.block);
+		loopEnv.addIf(done, loopEnv.loopEnd.block, testEnv.block);
 		loopEnd.mergeIncoming(loopEnv);
-		// convert int to the enum element with the same tag
-		var e = testEnv.opIntViewI0(Int.TYPE, tc.enumDecl.tagType, loopEnv[stmt.loopVar]);
-		var elem = e;
-		if (EnumSetType.?(stmt.varDecl.vtype)) {
-			// insert a coercion from enum to set
-			elem = tc.genEnumToSet(elem, testEnv);
-		}
-		testEnv[stmt.varDecl.ssa] = elem;
 
-		// check the elem is a member
-		var isMember = testEnv.opEnumSetHas(tc, set, e);
+		// check whether the enum value with the current tag is a member of the set
+		var one = graph.valConst(it, it.box(1));
+		var low = testEnv.add(it.opAnd(), [testEnv[stmt.loopVar2], one], Facts.NONE);
+		var isMember = testEnv.add(it.opEq(), [low, one], Facts.NONE);
 		var bodyEnv = testEnv.split();
 		testEnv.addIf(isMember, bodyEnv.block, loopUpdate.block);
 		loopUpdate.mergeIncoming(testEnv);
+
+		// convert the index to the enum element with the same tag
+		var viewOp = Opcode.EnumViewI(Int.TYPE, EnumType.!(tc.enumDecl.getDeclaredType())).op();
+		var elem: SsaInstr = bodyEnv.pure(viewOp, [bodyEnv[stmt.loopVar]]);
+		if (EnumSetType.?(stmt.varDecl.vtype)) {
+			// insert a coercion from enum to set
+			elem = tc.genEnumToSet(elem, bodyEnv);
+		}
+		bodyEnv[stmt.varDecl.ssa] = elem;
 
 		// generate the body
 		bodyEnv.genStmt(stmt.body);
 		loopUpdate.merge(bodyEnv);
 
-		// add the update to the loop control variable
+		// add the updates to the loop control variables
 		if (loopUpdate.reachable()) {
 			var env = loopUpdate.toEnv(loopEnv);
 			var update = env.at(exprSource(stmt.expr)).opIntAdd(env[stmt.loopVar], graph.oneConst());
 			env[stmt.loopVar] = update;
+			var shr = env.add(it.opShr(), [env[stmt.loopVar2], graph.oneConst()], Fact.O_NO_SHIFT_CHECK);
+			env[stmt.loopVar2] = shr;
 			loopCond.merge(env);
 		}
 		loopEnd.setEnv(env);
@@ -426,7 +440,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 		loopEnv.loopStart = loopUpdate;
 		loopEnv.loopEnd = loopEnd;
 		var cond = loopEnv.genExpr(cond);
-		if (loopEnv.end) return null; // condition ended the block somehow
+		if (loopEnv.end()) return null; // condition ended the block somehow
 		if (context.compiler.VstBranchOpt && Ssa.isFalseConst(cond)) {
 			// this is not a loop at all; skip the body
 			return loopFallThru(env, loopEnv);
@@ -459,8 +473,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 		return null;
 	}
 	def loopFallThru(env: VstSsaEnv, loopEnv: VstSsaEnv) -> SsaInstr {
-		env.end = loopEnv.end;
-		env.block = loopEnv.block;
+		env.set(loopEnv.block).setPrev(loopEnv.prev);
 		env.varMap = loopEnv.varMap;
 		return null;
 	}
@@ -499,11 +512,14 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 		// generate code for key
 		var key = env.genExpr(stmt.expr), keyType = stmt.expr.exactType;
 		var origKey = key;
-		if (env.end) return null; // condition ended the block somehow
+		if (env.end()) return null; // condition ended the block somehow
+		// Try constant-folding first.
+		if (context.compiler.VstBranchOpt && SsaConst.?(key)) return foldMatch(stmt, env, keyType, key);
+
 		// gather all the cases, putting the default at the end
 		var cases = Vector<MatchCase>.new().grow(stmt.cases.length());
 		for (l = stmt.cases.list; l != null; l = l.tail) {
-			if (l.head.default != null) continue;
+			if (l.head.isDefault) continue;
 			cases.put(l.head);
 		}
 		var defcase = stmt.defcase;
@@ -511,30 +527,15 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 
 		if (V3.isVariant(keyType)) {
 			// match on the variant's tag
-			key = env.addApply(null, V3Op.newVariantGetTag(keyType), [key]); // XXX: constant fold
+			key = env.addApply(null, Opcode.VariantGetTag(ClassType.!(keyType)).op(), [key]); // XXX: constant fold
 			keyType = V3.classDecl(keyType).tagType;
 		} else if (EnumType.?(keyType)) {
 			// match on the enum value (represented by its tag)
 			keyType = EnumType.!(keyType).enumDecl.tagType;
 		} else if (defcase == null) {
 			// materialize an empty default case if not exhaustive
-			defcase = MatchCase.new(null, null, EmptyStmt.new(null));
+			defcase = MatchCase.new(null, EmptyStmt.new(null));
 			cases.put(defcase);
-		}
-		if (context.compiler.VstBranchOpt && SsaConst.?(key)) {
-			// the key for the match is a value, fold the match
-			var val = SsaConst.!(key).val, limit = cases.length - 1;
-			for (i < limit) {
-				var c = cases[i];
-				if (matchPatterns(keyType, c.patterns.list, val)) {
-					if (c.patterns.length() == 1) genCaseBindings(key, c, env);
-					env.genStmt(c.stmt);
-					return null;
-				}
-			}
-			// no values matched, generate the default case
-			env.genStmt(cases[limit].stmt);
-			return null;
 		}
 		// generate an if cascade for the switch statement
 		var end = VstSsaMerge.new(this);
@@ -553,7 +554,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 				if (pats.length == 1) pat = pats[0];
 			} else {
 				// last case
-				cenv.block = cur.block;
+				cenv.set(cur.block);
 				if (c.patterns != null && c.patterns.length() == 1) pat = c.patterns.list.head;
 			}
 			// generate the body of the case and merge to end
@@ -564,24 +565,54 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 		end.setEnv(env);
 		return null;
 	}
+	def foldMatch(stmt: MatchStmt, env: VstSsaEnv, keyType: Type, key: SsaInstr) -> SsaInstr {
+		var val = SsaConst.!(key).val;
+		if (V3.isVariant(keyType)) val = Int.box(V3.getVariantTag(Record.!(val).rtype)); // variant matches on tag
+		var defcase: MatchCase;
+		for (l = stmt.cases.list; l != null; l = l.tail) {
+			var c = l.head;
+			if (matchPatterns(keyType, c.patterns.list, val)) {
+				if (c.patterns.length() == 1) genCaseBindings(key, c, env);
+				env.genStmt(c.stmt);
+				return null;
+			}
+		}
+		// no values matched, generate the default case
+		if (stmt.defcase != null) env.genStmt(stmt.defcase.stmt);
+		return null;
+	}
 	def genPatternCond(keyType: Type, cur: SsaBuilder, pat: MatchPattern, origKey: SsaInstr, key: SsaInstr) -> SsaInstr {
 		if (pat.vdecl != null && pat.variantCase == null) {
-			// type case, generate "T.?(key)"
-			var query = V3Op.newTypeQuery(keyType, pat.vdecl.tref.binding);
+			var t = pat.vdecl.tref.binding;
+			if (V3.isVariant(t)) {
+				// subtype variant pattern: generate "S.?(origKey)" using the pre-tag-extraction value
+				var query = Opcodes.newTypeQuery(origKey.getType(), t);
+				return cur.addApply(null, query, [origKey]);
+			}
+			// type case (first grammar rule "id: TypeRef"), generate "T.?(key)"
+			var query = Opcodes.newTypeQuery(keyType, t);
 			return cur.addApply(null, query, [key]);
 		} else {
 			// this is a value / tag case, generate "key == const"
 			var const = graph.valConst(keyType, pat.val);
-			return cur.addApply(null, V3Op.newEqual(keyType), [key, const]); // XXX: cache equality operator
+			return cur.addApply(null, Opcodes.newEqual(keyType), [key, const]); // XXX: cache equality operator
 		}
 	}
 	def matchPatterns(keyType: Type, pl: List<MatchPattern>, val: Val) -> bool {
 		while (pl != null) {
 			var pat = pl.head;
 			if (pat.vdecl != null) {
-				var r = Eval.doQuery0(keyType, pat.vdecl.tref.binding, val);
-				if (r) return true;
-			} else if (Values.equal(val, pat.val)) {
+				var t = pat.vdecl.vtype;
+				if (V3.isVariant(t)) {
+					// subtype pattern: check if integer tag falls in the subtype's DFS range
+					var decl = ClassType.!(t).classDecl;
+					var tagVal = Int.unbox(val);
+					if (tagVal >= decl.minTag && tagVal <= decl.maxTag) return true;
+				} else {
+					var r = Eval.doQuery0(keyType, t, val);
+					if (r) return true;
+				}
+			} else if (Values.identical(val, pat.val)) {
 				return true;
 			}
 			pl = pl.tail;
@@ -593,7 +624,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 		var p = c.patterns.first(), keyType = key.getType();
 		var newKey: SsaInstr, newKeyType: Type;
 		if (p.vdecl != null) {
-			newKeyType = p.vdecl.tref.binding;
+			newKeyType = p.vdecl.vtype;
 			newKey = env.opTypeSubsume(keyType, newKeyType, key);
 			p.vdecl.ssa.instr = newKey;
 		}
@@ -604,7 +635,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 			}
 			if (newKey.inputs.length > 0 && newKey.input0() == key) {
 				// type subsume shouldn't have been folded away
-				if (p.decl().variantTag > 0) newKey.facts |= Fact.O_NO_NULL_CHECK;
+				if (p.decl().minTag > 0) newKey.facts |= Fact.O_NO_NULL_CHECK;
 			}
 			var ta = [keyType], args = [newKey], i = 0;
 			var ic = ir.makeIrClass(newKeyType);
@@ -613,12 +644,12 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 				if (vdecl.isUnderscore()) continue; // unused part of a match
 				var fieldRef = IrSpec.new(newKeyType, ta, field);
 				vdecl.ssa = VstSsaVar.new();
-				var op = V3Op.newVariantGetField(fieldRef);
+				var op = Opcode.VariantGetField(ClassType.!(fieldRef.receiver), fieldRef.asField()).op();
 				var load = env.add(op, [newKey], fieldRef.member.facts);
 				vdecl.ssa.instr = load;
 				if (load.inputs.length == 1 && load.input0() == newKey) {
 					// loads of non-default variants don't need null checks
-					if (p.decl().variantTag > 0) load.facts |= Fact.O_NO_NULL_CHECK;
+					if (p.decl().minTag > 0) load.facts |= Fact.O_NO_NULL_CHECK;
 				}
 			}
 		}
@@ -687,37 +718,42 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 				var const = fieldConst(receiver, member, obj, env);
 				if (const != null) return const;
 				var spec = specOf(receiver, member, null);
-				var op = V3Op.newClassGetField(spec);
+				var op = Opcode.ClassGetField(ClassType.!(spec.receiver), spec.asField()).op();
 				return env.addApplyF(op, [obj], spec.member.facts);
 			}
 			ClassMethod(receiver, member, typeArgs) => {
 				var spec = specOf(receiver, member, typeArgs);
-				return env.addOp(V3Op.bestCallVirtual(spec), Facts.NONE);
+				return env.addOp(Opcodes.bestCallVirtual(spec), Facts.NONE);
 			}
 			ClassField(receiver, member) => {
 				var spec = specOf(receiver, member, null);
-				var op = if(V3.isVariant(receiver), V3Op.newVariantGetField(spec), V3Op.newClassGetField(spec));
+				var op = if(V3.isVariant(receiver), Opcode.VariantGetField(ClassType.!(spec.receiver), spec.asField()).op(), Opcode.ClassGetField(ClassType.!(spec.receiver), spec.asField()).op());
 				return env.addOp(op, Facts.NONE);
 			}
 			RefLayoutField(receiver, member) => {
-				var op = V3Op.newRefLayoutGetField(receiver, member.byteOffset, member.mtref.getType(), member.order);
+				var op = Opcode.RefLayoutGetField(receiver, member.byteOffset, member.order, member.mtref.getType()).op();
 				return env.addApplyF(op, [obj], Facts.NONE);
 			}
 			RefLayoutNested(receiver, member) => {
-				var op = V3Op.newRefLayoutIn(receiver, member.byteOffset, member.mtref.mtlayout);
+				var result = member.mtref.mtlayout;
+				if (!V3Ref_TypeCon.!(receiver.typeCon).writeable) result = RefType.!(result.layoutDecl.readonlyType);
+				var op = Opcode.RefLayoutIn(receiver, member.byteOffset, result).op();
 				return env.addApplyF(op, [obj], Facts.NONE);
 			}
 			LayoutField(receiver, member) => {
-				var op = V3Op.newRefLayoutGetField(receiver, member.byteOffset, member.mtref.getType(), member.order);
+				var op = Opcode.RefLayoutGetField(receiver, member.byteOffset, member.order, member.mtref.getType()).op();
 				return env.addOp(op, Facts.NONE);
 			}
 			LayoutNested(receiver, member) => {
-				var op = V3Op.newRefLayoutIn(receiver, member.byteOffset, member.mtref.mtlayout);
+				var op = Opcode.RefLayoutIn(receiver, member.byteOffset, member.mtref.mtlayout).op();
 				return env.addOp(op, Facts.NONE);
 			}
 			ClassNew(receiver, member, funcType) => {
 				var spec = specOf(receiver, member, null);
-				return env.addOp(newClassAllocOp(spec, funcType, env), Facts.NONE);
+				if (spec.member == null) return env.addOp(Opcode.ClassAlloc(receiver).op(), Facts.NONE);
+				var funcType = elimTypeVars(funcType);
+				var paramTypes = Function.getParamTypeArray(funcType), classType = spec.receiver;
+				return env.addOp(Opcode.ClassNew(spec).op(), Facts.NONE);
 			}
 			ComponentMethod(member, typeArgs) => {
 				var spec = specOf(member.receiver.getDeclaredType(), member, typeArgs);
@@ -730,12 +766,12 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 				var const = fieldConst(receiver, member, obj, env);
 				if (const != null) return const;
 				var spec = specOf(receiver, member, null);
-				var op = V3Op.newComponentGetField(spec);
+				var op = Opcode.ComponentGetField(ComponentType.!(spec.receiver), spec.asField()).op();
 				return env.addApplyF(op, [obj], spec.member.facts);
 			}
 			VariantField(receiver, member) => {
 				var spec = specOf(receiver, member, null);
-				var op = V3Op.newVariantGetField(spec);
+				var op = Opcode.VariantGetField(ClassType.!(spec.receiver), spec.asField()).op();
 				return env.addApplyF(op, [obj], spec.member.facts);
 			}
 			Inst(c, facts) => {
@@ -755,7 +791,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 				if (vcase.decl.params == null) {
 					if (variant.open()) {
 						// polymorphic; generate an allocation
-						var op = V3Op.newVariantAlloc(variant, TypeUtil.NO_TYPES);
+						var op = Opcode.VariantAlloc(ClassType.!(variant), TypeUtil.NO_TYPES).op();
 						return env.pure(op, Ssa.NO_INSTRS);
 					} else {
 						// monomorphic; generate a constant
@@ -765,7 +801,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 				}
 				var constructor = ir.makeIrClass(variant).methods[0];
 				var spec = IrSpec.new(variant, [variant], constructor);
-				var op = V3Op.newVariantAlloc(variant, spec.getParamTypes());
+				var op = Opcode.VariantAlloc(ClassType.!(variant), spec.getParamTypes()).op();
 				return env.addOp(op, Fact.O_PURE);
 			}
 			Partial(c, facts) => {
@@ -785,7 +821,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 				return null;
 			}
 			DefaultValue(t) => {
-				return env.addApply(env.source, V3Op.newDefaultValue(t), []);
+				return env.addApply(env.source, Opcode.DefaultValue(t).op(), []);
 			}
 			None => {
 				context.fail("unbound in genVarRead()");
@@ -822,7 +858,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 				env.opComponentSetField(spec, obj, val);
 			}
 			RefLayoutField(receiver, member) => {
-				var op = V3Op.newRefLayoutSetField(receiver, member.byteOffset, member.mtref.getType(), member.order);
+				var op = Opcode.RefLayoutSetField(receiver, member.byteOffset, member.order, member.mtref.getType()).op();
 				return env.addApplyF(op, [obj, val], Facts.NONE);
 			}
 			_ => {
@@ -892,29 +928,29 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 			Partial(boundMap) => {
 				// XXX: optimize C.m(... _ ...) and o.m(... _ ...) and <val>(... _ ...)
 				args = Arrays.prepend(target, args);
-				return env.addClosureCreate(V3Op.newCallClosure(target.getType()), args, boundMap);
+				return env.addClosureCreate(Opcode.CallClosure(FuncType.!(target.getType())).op(), args, boundMap);
 			}
 			PtrAtComponentField(receiver, field, ptrType) => {
 				var spec = getPointedAtIrSpec(receiver, field);
-				return env.addApply(env.source, V3Op.newPtrAtComponentField(spec, ptrType), Ssa.NO_INSTRS);
+				return env.addApply(env.source, Opcode.PtrAtComponentField(ComponentType.!(spec.receiver), spec.asField(), PointerType.!(ptrType)).op(), Ssa.NO_INSTRS);
 			}
 			PtrAtObjectField(receiver, field, ptrType) => {
 				var spec = getPointedAtIrSpec(receiver, field);
-				return env.addApply(env.source, V3Op.newPtrAtObjectField(spec, ptrType), [target]);
+				return env.addApply(env.source, Opcode.PtrAtObjectField(ClassType.!(spec.receiver), spec.asField(), PointerType.!(ptrType)).op(), [target]);
 			}
 			PtrAtRefLayoutField(receiver, field, ptrType) => {
-				var op = V3Op.newPtrAtRefLayoutField(receiver, field.byteOffset, ptrType);
+				var op = Opcode.PtrAtRefLayoutField(RefType.!(receiver), field.byteOffset, PointerType.!(ptrType)).op();
 				return env.addApply(env.source, op, [target]);
 			}
 			PtrAtUnboxedObjectField(receiver, fields, ptrType) => {
 				var irSpecs: List<IrSpec> = Lists.map<(Type, VstField), IrSpec>(fields, getPointedAtIrSpec(_, _));
-				var op = V3Op.newPtrAtUnboxedObjectField(irSpecs, ptrType);
+				var op = Opcode.PtrAtUnboxedObjectField(ClassType.!(irSpecs.head.receiver), Lists.map(irSpecs, IrSpec.asField), PointerType.!(ptrType)).op();
 				var tgt = [target];
 				return env.addApply(env.source, op, tgt);
 			}
 			PtrAtUnboxedComponentField(receiver, fields, ptrType) => {
 				var irSpecs: List<IrSpec> = Lists.map<(Type, VstField), IrSpec>(fields, getPointedAtIrSpec(_, _));
-				var op = V3Op.newPtrAtUnboxedComponentField(irSpecs, ptrType);
+				var op = Opcode.PtrAtUnboxedComponentField(ComponentType.!(irSpecs.head.receiver), Lists.map(irSpecs, IrSpec.asField), PointerType.!(ptrType)).op();
 				var tgt = Ssa.NO_INSTRS;
 				return env.addApply(env.source, op, tgt);
 			}
@@ -953,15 +989,6 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 			pre = error(lval, "invalid lvalue");
 		}
 		return (pre, post);
-	}
-	def newClassAllocOp(spec: IrSpec, funcType: Type, env: VstSsaEnv) -> Operator {
-		if (spec.member == null) {
-			// trivial constructor
-			funcType = elimTypeVars(funcType);
-			var paramTypes = Function.getParamTypeArray(funcType), classType = spec.receiver;
-			return V3Op.newEmptyClassAllocP(classType, paramTypes);
-		}
-		return V3Op.newClassAlloc(spec);
 	}
 	def specOf(receiver: Type, member: VstMember, typeArgs: TypeArgs) -> IrSpec {
 		return VstIr.specOf(ir, receiver, member, typeArgs);
@@ -1027,7 +1054,8 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 			endType = elimTypeVars(expr.end.exactType);
 		}
 		var startType = elimTypeVars(expr.start.exactType);
-		var op = if(expr.plus, V3Op.newRangeFromPlus, V3Op.newRangeFromTo)(rangeType, startType, endType);
+		var rt = RangeType.!(rangeType), st = IntType.!(startType), et = IntType.!(endType);
+		var op = (if(expr.plus, Opcode.RangeFromPlus(rt, st, et), Opcode.RangeFromTo(rt, st, et))).op();
 		return env.addApply(exprSource(expr), op, [range, start, end]);
 	}
 	def evalAppExprs(t: Expr, appbind: AppBinding, a: VstList<Expr>, boundMap: Array<int>, env: VstSsaEnv) -> (SsaInstr, Array<SsaInstr>) {
@@ -1127,9 +1155,9 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 		// isAnd  &&: if(left) right; else (); phi(left, right)
 		// !isAnd ||: if(left) (); else right; phi(left, right)
 		var le = env.genExpr(left);
-		if (env.end) return env.addDefaultValue(le.getType());
+		if (env.end()) return env.addDefaultValue(le.getType());
 		// fold (K && e) and (K || e)
-		if (SsaConst.?(le)) return foldLazyEvalL(isAnd, le.unbox<bool>(), right, env);
+		if (SsaConst.?(le)) return foldLazyEvalL(isAnd, V3.unboxBool(SsaConst.!(le).val), right, env);
 		var merge = VstSsaMerge.new(this);
 		var fenv = env.split();
 		if (isAnd) {
@@ -1139,19 +1167,19 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 			env.addIf(le, merge.block, fenv.block);
 			merge.mergeIncoming(env);
 		}
-		var re = fenv.genExpr(right), fend = fenv.end;
+		var re = fenv.genExpr(right), fend = fenv.end();
 		merge.merge(fenv);
 		// fold (e && K) and (e || K)
 		if (SsaConst.?(re)) {
 			merge.setEnv(env);
-			return foldLazyEvalR(isAnd, le, re.unbox<bool>());
+			return foldLazyEvalR(isAnd, le, V3.unboxBool(SsaConst.!(re).val));
 		}
 		if (le == re) {
 			// x [&&,||] x == x
 			merge.setEnv(env);
 			return le;
 		} else {
-			// if fenv.end, then the false branch is a dead end (e.g. a throw)
+			// if fenv.end(), then the false branch is a dead end (e.g. a throw)
 			var ce = graph.boolConst(!isAnd);
 			var result = if(fend, ce, merge.newPhi2(Bool.TYPE, ce, re));
 			merge.setEnv(env);
@@ -1181,7 +1209,7 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 		var exprs = expr.exprs.asArray();
 		var cond = env.genExpr(exprs[0]);
 		if (context.compiler.VstBranchOpt && SsaConst.?(cond)) {
-			if (cond.unbox<bool>()) {
+			if (V3.unboxBool(SsaConst.!(cond).val)) {
 				// condition is always true
 				return env.genExpr(exprs[1]);
 			} else {
@@ -1194,25 +1222,28 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 		var trueVal = tenv.genExpr(exprs[1]);
 		var falseVal = if(exprs.length == 3, fenv.genExpr(exprs[2]), fenv.addDefaultValue(expr.exactType));
 		var merge = VstSsaMerge.new(this);
-		var trueThru = !tenv.end, falseThru = !fenv.end;
+		var trueThru = !tenv.end(), falseThru = !fenv.end();
 		merge.merge(tenv);
 		merge.merge(fenv);
-		merge.setEnv(env);
+		var result: SsaInstr;
 		if (trueThru) {
 			// did both fall through?
 			var t = elimTypeVars(expr.exactType);
 			if (falseThru) {
-				if (trueVal == falseVal) return trueVal; // same in either case
-				else return merge.newPhi2(t, trueVal, falseVal);
+				if (trueVal == falseVal) result = trueVal; // same in either case
+				else result = merge.newPhi2(t, trueVal, falseVal);
+			} else {
+				// only the true branch fell through
+				result = trueVal;
 			}
-			// only the true branch fell through
-			return trueVal;
-		}
-		if (falseThru) {
+		} else if (falseThru) {
 			// only the false branch fell through
-			return falseVal;
+			result = falseVal;
+		} else {
+			result = graph.nop(); // neither fell through
 		}
-		return graph.nop(); // neither fell through
+		merge.setEnv(env); // after any phis, so that {env} inserts after them
+		return result;
 	}
 	def visitFunExpr(expr: FunExpr, env: VstSsaEnv) -> SsaInstr {
 		// The function is lifted to the outer container (component or class).
@@ -1235,7 +1266,8 @@ class VstSsaGen extends VstVisitor<VstSsaEnv, SsaInstr> {
 			args[i] = env[l.head.1.decl.ssa];
 		}
 		var paramTypes = Lists.toArray(List.new(expr.func.ftype, expr.func.params.mapList(ParamDecl.vtype)));
-		var op = V3Op.newCallClosure2(expr.func.ftype, paramTypes);
+		var ftype = expr.func.ftype;
+		var op = Operator.new(Opcode.CallClosure(FuncType.!(ftype)), Function.siga(paramTypes, Function.getReturnType(ftype)));
 		return env.addClosureCreate(op, args, indexMap);
 	}
 
@@ -1265,6 +1297,7 @@ class VstSsaEnv extends SsaBuilder {
 	var loopEnd: VstSsaMerge;
 
 	new(size: int, gen, parent, block: SsaBlock) super(gen.context, gen.graph, block) {
+		opt = gen.opt;
 		if (parent == null) varMap = Array.new(size);
 		else varMap = parent.varMap;
 	}
@@ -1313,17 +1346,17 @@ class VstSsaEnv extends SsaBuilder {
 	}
 	def genVarDecl(v: VarDecl) {
 		if (v.ssa.index >= 0) gen.nonSsaVars[v.ssa.index] = v;
-		if (!end) this[v.ssa] = if(v.init != null, genExpr(v.init), addDefaultValue(v.vtype));
+		if (!end()) this[v.ssa] = if(v.init != null, genExpr(v.init), addDefaultValue(v.vtype));
 		addNewVarDecl(v);
 	}
 	def addNewVarDecl(v: VarDecl) {
 		addNewVar(v.name(), v.vtype, v.ssa.index, [this[v.ssa]]);
 	}
 	def genStmt(s: Stmt) {
-		if (!end) s.accept(gen, this);
+		if (!end()) s.accept(gen, this);
 	}
 	def genExpr(e: Expr) -> SsaInstr {
-		if (!end) {
+		if (!end()) {
 			var i = e.accept(gen, this);
 			var it = e.implicitType, xt = e.exactType;
 			if (it == null || it == xt) return i;
@@ -1358,7 +1391,7 @@ class VstSsaMerge(gen: VstSsaGen) {
 			var v = ssa[i];
 			if (v != null && v.ssa.isWrittenInLoop(loopNum)) {
 				varMap[v.ssa.index] = newPhi(v.vtype, Ssa.NO_INSTRS);
-				if (gen.context.compiler.DebugSymbol) block.append(SsaUpdateVar.new(v.ssa.index, [varMap[v.ssa.index]]));
+				if (gen.context.compiler.DebugVars) block.append(SsaUpdateVar.new(v.ssa.index, [varMap[v.ssa.index]]));
 			} else {
 				varMap[i] = vm[i];
 			}
@@ -1371,7 +1404,7 @@ class VstSsaMerge(gen: VstSsaGen) {
 	}
 	def merge(env: VstSsaEnv) {
 		// merge with the given ssa environment if it falls through
-		if (!env.end) {
+		if (!env.end()) {
 			env.addGoto(block);
 			mergeEdge(env, env.block.succ(0));
 		}
@@ -1414,7 +1447,7 @@ class VstSsaMerge(gen: VstSsaGen) {
 				}
 				var t = gen.nonSsaVars[v].vtype;
 				varMap[v] = newPhi(t, inputs);
-				if (gen.context.compiler.DebugSymbol) {
+				if (gen.context.compiler.DebugVars) {
 					var update = SsaUpdateVar.new(v, [varMap[v]]);
 					block.append(update);
 				}
@@ -1435,15 +1468,13 @@ class VstSsaMerge(gen: VstSsaGen) {
 	def setEnv(env: VstSsaEnv) {
 		// set the environment to be this block, if reachable
 		if (predValues.length > 0) {
-			env.block = block;
+			env.set(block);
 			// XXX: transfer ownership instead of copying?
 			env.varMap = Arrays.dup(varMap);
-			env.end = false;
 			// XXX: optimize phis at this point
 		} else {
-			env.block = null;
+			env.set(null);
 			env.varMap = null;
-			env.end = true;
 		}
 	}
 	def reachable() -> bool {

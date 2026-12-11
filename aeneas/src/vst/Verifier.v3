@@ -14,6 +14,7 @@ class Verifier(compiler: Compiler, prog: Program) {
 	var methodOverrideChecks: List<(VstCompoundVerifier, VstMethod)>;
 	var numImports = 0;
 
+
 	def forAll<T>(vec: Vector<T>, do: T -> void) {
 		for (i < vec.length) {
 			if (!ERROR.notTooMany) break;
@@ -23,9 +24,10 @@ class Verifier(compiler: Compiler, prog: Program) {
 	def verify() {
 		var vst = prog.vst;
 		for (f in vst.files) buildFile(f);
-		forAll(vst.classes, resolveSuperClass);
+		forAll(vst.classes, resolveSuperClassAndDescriptorInfo);
 		forAll(vst.components, verifyComponent);
 		forAll(vst.classes, verifyClass);
+		forAll(vst.classes, assignVariantTagsIfRoot);
 		forAll(vst.enums, verifyEnum);
 		forAll(vst.layouts, verifyLayout);
 		forAll(vst.exports, verifyExport);
@@ -142,8 +144,12 @@ class Verifier(compiler: Compiler, prog: Program) {
 		else decl.typeEnv = file.typeEnv;
 		return cv;
 	}
-	def resolveSuperClass(decl: VstClass) {
-		decl.verifier.resolveSuperClass();
+	def resolveSuperClassAndDescriptorInfo(decl: VstClass) {
+		if (decl.superclass != null) {
+			var sdecl = decl.verifier.resolveSuperClass();
+			if (sdecl != null) sdecl.subclasses = List.new(decl, sdecl.subclasses);
+		}
+		if (decl.descriptorInfo != null) decl.verifier.resolveDescriptorInfo();
 	}
 	def checkLayoutCycle(decl: VstLayout) {
 		var cv = decl.verifier;
@@ -173,9 +179,10 @@ class Verifier(compiler: Compiler, prog: Program) {
 		var cv = decl.verifier;
 		if (cv.verified || cv.onstack) return;
 		// the class has not been verified, and is not involved in circular inheritance.
+		var superDesc: Type;
 		if (decl.superclass != null) {
 			var superType = decl.superclass.getType();
-			if (ClassType.?(superType)) {
+			if (ClassType.?(superType) && !decl.invalidSuperclass) {
 				var superClassType = ClassType.!(superType);
 				var superDecl = superClassType.classDecl;
 				cv.superType = superClassType;
@@ -185,12 +192,160 @@ class Verifier(compiler: Compiler, prog: Program) {
 				cv.superInitOrder = superDecl.verifier.initMax;
 				decl.numFields = superDecl.numFields;
 				decl.numMethods = superDecl.numMethods;
+				var sref = if(superDecl.descriptorInfo != null, superDecl.descriptorInfo.descriptorTypeRef);
+				if (sref != null && ClassType.?(sref.binding)) {
+					superDesc = ClassType.!(sref.binding).substitute(superClassType.getTypeArgs());
+				}
 			}
 		} else if (decl.kind == Kind.VARIANT) {
-			// top-level variant class
 			if (compiler.unboxVariantEarly(decl)) decl.repHints = List.new(VstRepHint.Unboxed, decl.repHints);
+			checkVariantDefaultCase(decl, cv);
 		}
+		if (decl.descriptorInfo == null) checkNoSuperDescriptor(decl, superDesc);
+		else verifyDescriptor(decl, superDesc);
 		cv.verify();
+	}
+	def verifyDescriptor(decl: VstClass, superDesc: Type) {
+		var info = decl.descriptorInfo;
+		// A descriptor's reserved metadata slots sit at fixed offsets right after the object
+		// header, so the root of the descriptor's own hierarchy must reserve them, ahead of
+		// any inherited fields.
+		if (info.describesTypeRef != null) markNeedsDescribes(decl);
+		if (info.descriptorTypeRef == null) return checkNoSuperDescriptor(decl, superDesc);
+		
+		var cv = decl.verifier, dref = info.descriptorTypeRef;
+		match (dref.binding) {
+			dtype: ClassType => {
+				// For class C descriptor D { }, check that D.describes == C
+				var dinfo = dtype.classDecl.descriptorInfo;
+				var ddtype: Type;
+				if (dinfo == null 				// descriptor type doesn't describe anything
+					|| dinfo.describesTypeRef == null 	// descriptor type doesn't describe anything
+					|| (ddtype = dinfo.describesTypeRef.binding) == null // descriptor type describes unresolved type
+					|| cv.thisType != ddtype.substitute(dtype.getTypeArgs())) { // descriptor type describes something else
+					 cv.errAtRange(dref.range()).set("DescriptorError",
+						Strings.format2("descriptor \"%s\" must describe this type \"%s\"", TYPE(dtype), TYPE(cv.thisType)));
+				}
+				// Check descriptor D is subtype of super.descriptor
+				if (superDesc != null) {
+					if (!TypeSystem.isSubtype(dtype, superDesc)) cv.errAtRange(dref.range()).set("DescriptorError",
+						Strings.format2("descriptor \"%s\" must be subtype of super descriptor \"%s\"", TYPE(dtype), TYPE(superDesc)));
+				}
+			}
+		}
+		// Mark all superclasses that they need a descriptor or a describes field.
+		var needsDescriptor = info.descriptorTypeRef != null;
+		var needsDescribes = info.describesTypeRef != null;
+		while (true) {
+			var info = decl.descriptorInfo;
+			if (info == null) info = decl.descriptorInfo = DescriptorInfo.new();
+			info.needsDescriptor |= needsDescriptor;
+			info.needsDescribes |= needsDescribes;
+			var sup = decl.superclass;
+			if (sup == null || decl.invalidSuperclass) { // add descriptor field to root class if not already present
+				if (needsDescriptor && info.descriptorField == null) {
+					var token = Token.new(decl.token.fileName, "descriptor", decl.token.beginLine, decl.token.beginColumn);
+					var fdecl = VstDescriptorField.new(token, decl);
+					decl.memberMap[token.image] = info.descriptorField = fdecl;
+				}
+				break;
+			}
+			var t = sup.getType();
+			if (!ClassType.?(t)) break;
+			decl = ClassType.!(t).classDecl;
+		}
+	}
+	// Mark a descriptor class and all of its superclasses as needing the reserved metadata slots.
+	def markNeedsDescribes(decl: VstClass) {
+		var decl = decl;
+		while (true) {
+			var info = decl.descriptorInfo;
+			if (info == null) info = decl.descriptorInfo = DescriptorInfo.new();
+			info.needsDescribes = true;
+			var sup = decl.superclass;
+			if (sup == null || decl.invalidSuperclass) return;
+			var t = sup.getType();
+			if (!ClassType.?(t)) return;
+			decl = ClassType.!(t).classDecl;
+		}
+	}
+	def checkNoSuperDescriptor(decl: VstClass, superDesc: Type) {
+		if (superDesc != null) {
+			decl.verifier.errAtToken(decl.token).set("DescriptorError", "expected descriptor for this class, as superclass has one"); // XXX: should be at {
+		}
+	}
+	// Check that a variant has at most one "case _".
+	def checkVariantDefaultCase(decl: VstClass, cv: VstCompoundVerifier) {
+		if (decl.cases == null) return;
+		for (c in decl.cases) {
+			if (c.isDefaultCase()) {
+				if (decl.hasDefaultCase) cv.errAtToken(c.token).set("VariantDeclError", "duplicate default case '_'");
+				decl.hasDefaultCase = true;
+			} else if (decl.hasDefaultCase) {
+				cv.errAtToken(c.token).set("VariantDeclError", "regular case must come before default case '_'");
+			}
+		}
+	}
+	// Returns the synthetic VstClass for the "case _" of a variant, or null if none.
+	def findDefaultCase(decl: VstClass) -> VstClass {
+		if (decl.cases != null) for (c in decl.cases) if (c.isDefaultCase()) return c.decl; // XXX: cache default case for variants
+		return null;
+	}
+	// Entry point for DFS tag assignment: only process root variants (no superclass).
+	// For each root variant, assigns contiguous tags via DFS preorder so that subtype
+	// variants get a range [lo, hi] covering all their descendants.
+	// "case _" gets its own leaf tag (so zero-initialization gives a well-defined value).
+	def assignVariantTagsIfRoot(decl: VstClass) {
+		if (decl.superclass != null) return;
+		if (!decl.isVariant()) return;			// skip non-variants
+		// Recursively number variant cases and subclasses
+		var nextTag = assignTagsDFS(decl, 0);
+		// Recompute the tag type to fit all newly assigned tags.
+		var width = if(nextTag <= 1, 1, Ints.log2Ceil(u32.!(nextTag)));
+		decl.tagType = Int.getType(false, width);
+		propagateTagType(decl, decl.tagType);
+	}
+	// DFS over a case/subtype node: assigns tags starting at nextTag and returns
+	// the next available tag after this subtree.
+	// "case _" is treated as a regular leaf case with its own tag slot, placed before
+	// any subtype variants. Its maxTag is extended to cover the subtypes' range.
+	def assignTagsDFS(decl: VstClass, nextTag: int) -> int {
+		decl.minTag = decl.maxTag = nextTag;	// low of this node's range
+		var caseList: List<VstClass>;
+		var subclassList: List<VstClass>;
+		var defaultCase: VstClass;
+		// Separate and reverse lists of cases and classes.
+		for (l = decl.subclasses; l != null; l = l.tail) {
+			var child = l.head;
+			if (child.isVariantCase()) caseList = List.new(child, caseList);
+			else subclassList = List.new(child, subclassList);
+		}
+		// Number cases first.
+		for (l = caseList; l != null; l = l.tail) {
+			var child = l.head;
+			if (child.variantCase.isDefaultCase()) defaultCase = child;
+			else child.minTag = child.maxTag = nextTag++;
+		}
+		// If the variant has parameters, it's a single case (data type)
+		if (decl.params != null) nextTag++;
+		// Number non-case subclasses recursively.
+		for (l = subclassList; l != null; l = l.tail) {
+			nextTag = assignTagsDFS(l.head, nextTag);
+		}
+		if (defaultCase != null) defaultCase.maxTag = nextTag - 1; // XXX: don't use -1, use open interval
+		decl.maxTag = nextTag - 1;
+		return nextTag;
+	}
+	// Propagate the root's tagType down to all cases and subtype variants.
+	def propagateTagType(decl: VstClass, tagType: IntType) {
+		if (decl.syntheticDefault != null) decl.syntheticDefault.tagType = tagType;
+		if (decl.cases != null) {
+			for (c in decl.cases) c.decl.tagType = tagType;
+		}
+		for (l = decl.subclasses; l != null; l = l.tail) {
+			l.head.tagType = tagType;
+			propagateTagType(l.head, tagType);
+		}
 	}
 	def verifyEnum(decl: VstEnum) {
 		var cv = decl.verifier;
@@ -436,6 +591,7 @@ def formatPrev(msg: string, prev: FilePoint) -> string {
 }
 class VstCompoundVerifier {
 	def compound: VstCompound;
+	var numFunExprs: int;
 	def thisType: Type;
 	def verifier: Verifier;
 	def file: VstFile;
@@ -465,24 +621,53 @@ class VstCompoundVerifier {
 			isImport = VstComponent.!(compound).importName != null;
 		}
 	}
-	def resolveSuperClass() {
-		var decl = classDecl; // XXX: rename for consistency
+	def resolveSuperClass() -> VstClass {
 		if (this.onstack) {
-			// if this class is on the stack, then there is circular inheritance.
-			errAtDecl(decl).InheritanceError("cyclic inheritance detected");
-		} else {
-			// the class has not been verified yet.
-			if (decl.superclass != null) {
-				// bind the super class first.
-				var stype = resolveType(decl.superclass, decl.typeEnv);
-				if (stype != null) {
-					this.onstack = true;
-					if (stype.typeCon.kind == decl.typeCon.kind) verifier.resolveSuperClass(ClassType.!(stype).classDecl);
-					else errAtRange(decl.superclass.range()).InheritanceError("cannot extend non-class type");
-					this.onstack = false;
+			// If this class is on the stack, then there is circular inheritance.
+			errAtDecl(classDecl).InheritanceError("cyclic inheritance detected");
+			classDecl.invalidSuperclass = true;
+			return null;
+		}
+		if (classDecl.invalidSuperclass) return null;
+		var sref = classDecl.superclass, stype = sref.binding;
+		if (stype != null) {
+			// Avoid quadratic complexity by short-cutting previously resolved superclass reference.
+			return if(ClassType.?(stype), ClassType.!(stype).classDecl);
+		}
+		// Resolve the reference to the superclass in the class's type environment.
+		stype = resolveType(sref, classDecl.typeEnv);
+		if (stype == null) return null; // resolution failed, should already have reported an error
+		if (stype.typeCon.kind != classDecl.typeCon.kind || !ClassType.?(stype)) {
+			errAtRange(classDecl.superclass.range()).InheritanceError("cannot extend non-class type");
+			classDecl.invalidSuperclass = true;
+			return null;
+		}
+		this.onstack = true;
+		var sdecl = ClassType.!(stype).classDecl;
+		if (sdecl.superclass != null) sdecl.verifier.resolveSuperClass();
+		if (stype.typeCon.kind == Kind.VARIANT) {
+			if (!classDecl.isVariantCase()) {
+				if (sdecl.isVariantCase()) {
+					errAtRange(classDecl.superclass.range()).InheritanceError("cannot extend variant case");
+				} else {
+					// Adjust the binding for variant subclasses to refer to the default case of the superclass.
+					var cdecl = verifier.findDefaultCase(sdecl); // XXX: ugly special case to adjust binding
+					if (cdecl != null) {
+						var ctype = cdecl.typeCon.create(stype.nested); // substitute super ref type args
+						sref.binding = ctype;
+					} else {
+						errAtRange(classDecl.superclass.range()).InheritanceError("cannot extend variant without a default case");
+					}
 				}
 			}
 		}
+		this.onstack = false;
+		return if(!classDecl.invalidSuperclass, sdecl);
+	}
+	def resolveDescriptorInfo() {
+		var info = classDecl.descriptorInfo;
+		if (info.describesTypeRef != null) resolveClassType(info.describesTypeRef, classDecl.typeEnv, "DescriptorError");
+		if (info.descriptorTypeRef != null) resolveClassType(info.descriptorTypeRef, classDecl.typeEnv, "DescriptorError");
 	}
 	def buildMembers() {
 		var decl = compound; // XXX: rename for consistency
@@ -492,7 +677,7 @@ class VstCompoundVerifier {
 			var p = list.head;
 			var writability = if(p.isReadOnly, Writability.READ_ONLY, Writability.WRITEABLE);
 			var field = VstField.new(false, writability, p.token, p.tref, null, null);
-			field.synthetic = true;
+			field.isSynthetic = true;
 			p.member = field;
 			decl.members = List.new(field, decl.members);
 		}
@@ -608,7 +793,7 @@ class VstCompoundVerifier {
 			memberinits = List.new(decl, memberinits);
 			if (compound.constructor != null) compound.constructor.markNontrivial();
 		}
-		if (compound.isVariant() && !decl.synthetic) errAtDecl(decl).FieldDeclError("type cannot have an explicit field");
+		if (compound.isVariant() && !decl.isSynthetic) errAtDecl(decl).FieldDeclError("type cannot have an explicit field");
 	}
 	def checkNew(decl: VstNew) {
 		typeEnv = compound.typeEnv;
@@ -620,7 +805,7 @@ class VstCompoundVerifier {
 				var superCons = superType.classDecl.constructor;
 				decl.superclause.constructor = superCons;
 				if (superCons.nontrivial()) decl.markNontrivial();
-			} else if (decl.superclause != null) {
+			} else if (decl.superclause != null && !classDecl.invalidSuperclass) {
 				errAtPoint(decl.superclause.point).InheritanceError("class has no super class");
 			}
 		} else if (decl.superclause != null) {
@@ -665,7 +850,7 @@ class VstCompoundVerifier {
 				"index operation cannot be declared in component");
 			errAtDecl(decl).IndexDeclError(msg);
 		}
-		if (compound.isVariantCase() && EmptyStmt.?(decl.func.body)) {
+		if (compound.isVariantCase() && !Strings.equal(compound.name(), "_") && EmptyStmt.?(decl.func.body)) {
 			errAtStmt(decl.func.body).UnimplementedError("variant method must have a body");
 		}
 		if (decl.typeParams != null) typeEnv = decl.typeEnv = buildTypeEnv(typeEnv, decl.typeParams);
@@ -828,7 +1013,8 @@ class VstCompoundVerifier {
 				var leftType = if(x.left != null, resolveType(x.left, typeEnv));
 				if (V3.isVariant(leftType)) {
 					// Variant.Case resolution.
-					var member = ClassType.!(leftType).classDecl.memberMap[x.name.image];
+					var lct = ClassType.!(leftType);
+					var member = lct.classDecl.memberMap[x.name.image];
 					if (VstCaseMember.?(member)) {
 						var typeCon = VstCaseMember.!(member).decl.typeCon;
 						if (x.nested != null) {
@@ -868,6 +1054,16 @@ class VstCompoundVerifier {
 				return x.binding = typeCon.create(nested);
 			}
 			_ => return V3.fail("unknown unbound type");
+		}
+	}
+	def resolveClassType(tref: TypeRef, typeEnv: TypeEnv, error: string) -> ClassType {
+		match (resolveType(tref, typeEnv)) {
+			x: ClassType => return x;
+			x: Type => {
+				errAtRange(tref.range()).set(error, Strings.format1("expected class type, got %s", TYPE(x)));
+				return null;
+			}
+			_ => return null;
 		}
 	}
 	def resolveRefType(typeCon: V3Ref_TypeCon, tref: NamedTypeRef) -> Type {
@@ -952,7 +1148,7 @@ class VstCompoundVerifier {
 						total += s;
 					}
 				}
-				return total; 
+				return total;
 			}
 			Field(f) => {
 				var decl = env.lookupVar(f.ident.name.image, 0);
@@ -1156,6 +1352,10 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		stmt.loopVar = VstSsaVar.new(); // synthesize new loop variable
 		setAssigned(stmt.loopVar);
 		var elemType = getForeachElemType(stmt.expr);
+		if (EnumSetType.?(stmt.expr.exactType)) {
+			stmt.loopVar2 = VstSsaVar.new(); // synthesize variable holding the remaining set
+			setAssigned(stmt.loopVar2);
+		}
 		if (varDecl.tref == null) varDecl.vtype = elemType;
 		else if (!isAssignable(elemType, varDecl.vtype)) errAtExpr(stmt.expr).TypeError(varDecl.vtype, elemType, "foreach");
 		typeCheckStmtWithNewScope(stmt.body);
@@ -1263,22 +1463,16 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		return Void.TYPE;
 	}
 	def visitMatch(stmt: MatchStmt, outer: Type) -> Type {
-		var mv = MatchStmtVerifier.new(inferClosedType(stmt.expr), this);
+		var mv = MatchStmtVerifier.new(stmt, inferClosedType(stmt.expr), this);
 		var bf = FLOW_NONE;
 		for (cases = stmt.cases.list; cases != null; cases = cases.tail) {
-			var c = cases.head;
-			if (c.default != null) { // check default case last
-				mv.addDefaultCase(c);
-				stmt.defcase = c;
-				continue;
+			var c = cases.head, pats = c.patterns.list;
+			// visit match patterns first
+			for (p = pats; p != null; p = p.tail) {
+				visitMatchPattern(mv, c, p.head);
 			}
-			var count = 0;
-			for (p = c.patterns.list; p != null; p = p.tail) {
-				visitMatchPattern(mv, p.head);
-				count++;
-			}
-			var pat = if(count == 1, c.patterns.list.head);
 			flow = FLOW_THRU;
+			var pat = if(pats != null && pats.tail == null, pats.head);
 			var bindings = pat != null && (pat.vdecl != null || pat.params != null);
 			if (bindings) {
 				var prev = methodEnv.env.enterScope();
@@ -1288,23 +1482,25 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 			} else {
 				bf = mergeFlow(bf, typeCheckStmt(c.stmt));
 			}
+//			Terminal.put1("  bf = %d\n", bf);
 		}
-		if (stmt.defcase != null) {
-			flow = FLOW_THRU;
-			mv.addDefaultCase(stmt.defcase);
-			flow = mergeFlow(bf, typeCheckStmt(stmt.defcase.stmt));
-		} else {
-			flow = if(mv.allCovered(), bf, FLOW_THRU);
-		}
+		flow = if(mv.allCovered(), bf, FLOW_THRU);
+//		Terminal.put1("  flow = %d\n", flow);
 		mv.end(stmt);
 		return Void.TYPE;
 	}
-	def visitMatchPattern(mv: MatchStmtVerifier, pat: MatchPattern) {
-		if (pat.vdecl != null) {
+	def visitMatchPattern(mv: MatchStmtVerifier, c: MatchCase, pat: MatchPattern) {
+		var vdecl = pat.vdecl;
+		if (vdecl != null) {
 			if (pat.params != null) errAtRange(pat.params.range()).MatchError("match type cannot have parameters");
-			var ttype = methodEnv.resolveType(pat.vdecl.tref);
-			pat.vdecl.vtype = ttype;
-			return mv.addTypePattern(pat, ttype);
+			if (vdecl.tref != null) {
+				vdecl.vtype = methodEnv.resolveType(vdecl.tref);
+				return mv.addTypePattern(pat, vdecl.vtype);
+			} else {
+				// id: _ or simply _
+				vdecl.vtype = mv.etype;
+				return mv.addDefaultCase(c);
+			}
 		}
 		var e = pat.expr;
 		if (Literal.?(e)) {
@@ -1339,7 +1535,12 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		mv.addValue(pat, val);
 	}
 	def bindPatternVariables(mv: MatchStmtVerifier, pat: MatchPattern) {
-		if (pat.vdecl != null) return methodEnv.bindVar(pat.vdecl);
+		var vdecl = pat.vdecl;
+		if (vdecl != null) {
+			if (vdecl.tref == null) vdecl.vtype = mv.etype;  // id: _
+			if (vdecl.ssa == null) methodEnv.bindVar(vdecl); // skip binding for synthetic subtype vdecls
+			return;
+		}
 		if (pat.variantCase == null) return;  // already an error
 		var vt = mv.variantType;
 		if (vt == null) return;
@@ -1371,14 +1572,53 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 	def checkVariantPattern(mv: MatchStmtVerifier, pat: MatchPattern) {
 		if (!VarExpr.?(pat.expr)) return;
 		var ve = VarExpr.!(pat.expr), vt = mv.variantType;
-		if (ve.expr != null) {
-			return errAtExpr(ve).MatchError(Strings.format1("match on type %q requires unqualified case", vt.render));
+		var name = ve.ident.name.image;
+		if (ve.expr == null) {
+			var vc = pat.variantCase = vt.lookupCase(name);
+			// TODO: look up type and check for subtype in the case of extends
+			if (vc == null) return errAtExpr(ve).MatchError(Strings.format2("type \"%s\" has no such case \"%s\"", TYPE(vt), name));
+			mv.addVariantPattern(pat, vc);
+			return;
 		}
-		var vc = pat.variantCase = vt.lookupCase(ve.ident.name.image);
-		if (vc == null) {
-			return errAtExpr(ve).MatchError(Strings.format2("unresolved case %q.%s", vt.render, ve.ident.name.image));
+		var b = lookupBinding(ve, null);
+		match (b) {
+			Type(t) => {
+				if (!TypeSystem.isSubtype(vt, t)) return errAtExpr(ve).MatchError(Strings.format2("type \"%s\" is not a subtype of \"%s\"", TYPE(t), TYPE(vt)));
+				var ct = ClassType.!(t), caseDecl = ct.classDecl.variantCase;
+				if (caseDecl != null) return mv.addVariantPattern(pat, caseDecl);
+				return;
+			}
+			VariantCase(receiver, member) => {
+				if (!TypeSystem.isSubtype(receiver, vt)) return errAtExpr(ve).MatchError(Strings.format2("type %s is not a subtype of \"%s\"", TYPE(receiver), TYPE(vt)));
+				var ct = ClassType.!(receiver), caseDecl = ct.classDecl.variantCase;
+				if (caseDecl != null) return mv.addVariantPattern(pat, caseDecl);
+				return;
+			}
+			_ => ;
 		}
-		mv.addVariantPattern(pat, vc);
+		/*
+			// Not a named case; check if it names a direct subtype variant.
+			if (vt.classDecl.subtypes != null) {
+				var subtypeDecl = vt.classDecl.subtypes[name];
+				if (subtypeDecl != null) {
+					// For parameterized subtypes, propagate type args from match type.
+					var subtypeType: ClassType;
+					if (subtypeDecl.typeParams != null && vt.nested != null) {
+						subtypeType = ClassType.!(subtypeDecl.typeCon.create(vt.nested));
+					} else {
+						subtypeType = ClassType.!(subtypeDecl.typeCon.create0());
+					}
+					var tref = NamedTypeRef.new(null, ve.ident.name, null);
+					tref.binding = subtypeType;
+					pat.vdecl = VarDecl.new(ve.ident.name, tref, null);
+					pat.vdecl.isReadOnly = true;
+					pat.vdecl.vtype = subtypeType;
+					pat.vdecl.ssa = VstSsaVar.new();
+					return;
+				}
+			}
+		*/
+		return errAtExpr(ve).MatchError(Strings.format2("unresolved case %q.%s", vt.render, name));
 	}
 	def checkEnumPattern(mv: MatchStmtVerifier, pat: MatchPattern) {
 		if (!VarExpr.?(pat.expr)) return;
@@ -1622,7 +1862,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 					if (member.decl.params != null) {
 						var variant = V3.getSyntheticVariantType(receiver, member);
 						expr.target = null;
-						var op = V3Op.newVariantAlloc(variant, Function.getParamTypeArray(ftype));
+						var op = Opcode.VariantAlloc(ClassType.!(variant), Function.getParamTypeArray(ftype)).op();
 						expr.appbind = AppBinding.Apply(op, Fact.O_PURE | Fact.O_FOLDABLE);
 					} else {
 						expr.appbind = AppBinding.CallClosure(ftype);
@@ -1760,7 +2000,7 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 		// trim last parameter, which is the written value
 		var rev = Lists.reverse(member.func.params.list);
 		var list = Lists.reverse(rev.tail);
-		var typeList = Lists.map(list, TypeUtil.getParamType);
+		var typeList = Lists.map(list, ParamDecl.vtype);
 		var funcType = Function.newType(Tuple.newType(typeList), rev.head.vtype);
 		var typeArgs = V3.getTypeArgs(receiver);
 		if (typeArgs != null) funcType = funcType.substitute(typeArgs);
@@ -1775,19 +2015,19 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 				match (binding) {
 					RefLayoutRepeatedNested(receiver, member) => {
 						var mtref = member.mtref;
+						var result = mtref.mtlayout;
+						// a nested ref obtained through a read-only ref is itself read-only
+						if (!V3Ref_TypeCon.!(receiver.typeCon).writeable) result = RefType.!(result.layoutDecl.readonlyType);
 						expr.receiver = x.expr;
-						expr.read = AppBinding.Apply(V3Op.newRefLayoutAtRepeatedField(
-							receiver, member.byteOffset, mtref.scale, mtref.repeatCount, mtref.mtlayout),
+						expr.read = AppBinding.Apply(Opcode.RefLayoutAtRepeatedField(receiver, member.byteOffset, mtref.scale, mtref.repeatCount, result).op(),
 							Facts.NONE);
 						visitRepeatedIndex(expr.exprs);
-						return mtref.getType();
+						return result;
 					}
 					RefLayoutRepeatedField(receiver, member) => {
 						var mtref = member.mtref;
 						expr.receiver = x.expr;
-						expr.read = AppBinding.Apply(V3Op.newRefLayoutGetRepeatedField(
-							receiver, member.byteOffset, mtref.scale, mtref.repeatCount, mtref.getType(),
-							member.order),
+						expr.read = AppBinding.Apply(Opcode.RefLayoutGetRepeatedField(receiver, member.byteOffset, mtref.scale, mtref.repeatCount, member.order, mtref.getType()).op(),
 							Facts.NONE);
 						visitRepeatedIndex(expr.exprs);
 						return mtref.getType();
@@ -1827,11 +2067,12 @@ class TypeChecker(ERROR: ErrorGen, file: VstFile) extends VstVisitor<Type, Type>
 				var binding = lookupBinding(x, arrayType);
 				match (binding) {
 					RefLayoutRepeatedField(receiver, member) => {
+						if (!V3Ref_TypeCon.!(receiver.typeCon).writeable) {
+							errAtPoint(pt).set("AssignError", Strings.format1("illegal assignment to read-only %s element", TYPE(receiver)));
+						}
 						var mtref = member.mtref;
 						expr.receiver = x.expr;
-						expr.write = AppBinding.Apply(V3Op.newRefLayoutSetRepeatedField(
-							receiver, member.byteOffset, mtref.scale, mtref.repeatCount, mtref.getType(),
-							member.order),
+						expr.write = AppBinding.Apply(Opcode.RefLayoutSetRepeatedField(receiver, member.byteOffset, mtref.scale, mtref.repeatCount, member.order, mtref.getType()).op(),
 							Facts.NONE);
 						visitRepeatedIndex(expr.exprs);
 						return mtref.getType();
@@ -2386,26 +2627,32 @@ class ResolvedMember(receiver: Type, member: VstMember, typeArgs: TypeArgs, memb
 
 // A stateful helper to check various statement-wide properties (e.g. coverage)
 // for match statements.
-class MatchStmtVerifier(etype: Type, tc: TypeChecker) {
+class MatchStmtVerifier(stmt: MatchStmt, etype: Type, tc: TypeChecker) {
 	var variantType: ClassType;
 	var enumType: EnumType;
 	var valueMap: PartialMap<Val, MatchPattern>;
 	var covered: Array<MatchPattern>;
-	var default: MatchCase;
+	var requiresDefault: bool;
+
 	new() {
 		if (V3.isVariant(etype)) {
-			// TODO: improve variant case matches by not going to supertype
-			var vt = ClassType.!(etype);
-			while (vt.classDecl.isVariantCase()) {
-				var st = vt.getSuperType();
-				if (st == null) break;
-				vt = st;
+			variantType = ClassType.!(etype);
+			var decl = variantType.classDecl;
+			if (!decl.isVariantCase()) {
+				// Variant declaration. Only check covered if no declared subtypes.
+				requiresDefault = decl.hasDefaultCase;
+				if (!requiresDefault) covered = Array.new(decl.cases.length); // TODO: polymorphic datatypes
+			} else {
+				// Case declaration, or a variant with no cases.
+				if (decl.params != null) {
+					// data type. only check covered if not open (no type args that are themselves params).
+					if (!variantType.open()) covered = Array.new(1);
+				}
 			}
-			variantType = vt;
-			covered = Array.new(variantType.classDecl.cases.length);
 		} else if (EnumType.?(etype)) {
 			enumType = EnumType.!(etype);
 			covered = Array.new(enumType.enumDecl.cases.length);
+			// TODO: requires default if enum is extensible
 		}
 	}
 	def addValue(pat: MatchPattern, val: Val) {
@@ -2418,18 +2665,20 @@ class MatchStmtVerifier(etype: Type, tc: TypeChecker) {
 		valueMap[val] = pat;
 	}
 	def addVariantPattern(pat: MatchPattern, vc: VstCaseMember) {
-		if (covered[vc.tag] != null) {
-			MatchError(pat.expr.range(), "duplicate variant pattern", covered[vc.tag].expr.range());
+		if (covered != null) {
+			if (covered[vc.caseNum] != null) {
+				MatchError(pat.expr.range(), "duplicate variant pattern", covered[vc.tag].expr.range());
+			}
+			covered[vc.caseNum] = pat;
 		}
-		covered[vc.tag] = pat;
-		pat.val = Int.box(vc.tag);
+		pat.val = Int.box(vc.decl.minTag);
 	}
 	def addEnumPattern(pat: MatchPattern, vc: VstEnumCase) {
-		if (covered[vc.tag] != null) {
-			MatchError(pat.expr.range(), "duplicate case", covered[vc.tag].expr.range());
+		if (covered[vc.caseNum] != null) {
+			MatchError(pat.expr.range(), "duplicate case", covered[vc.caseNum].expr.range());
 		}
-		covered[vc.tag] = pat;
-		pat.val = Int.box(vc.tag);
+		covered[vc.caseNum] = pat;
+		pat.val = Int.box(vc.caseNum);
 	}
 	def addTypePattern(pat: MatchPattern, t: Type) {
 		var cast = TypeSystem.newTypeCast(etype, t);
@@ -2438,31 +2687,29 @@ class MatchStmtVerifier(etype: Type, tc: TypeChecker) {
 				MatchError(pat.vdecl.tref.range(),
 					Strings.format2("key of type %q can never match type %q", etype.render, t.render), null);
 			}
-			_ => ;
-		}
-		if (V3.isVariant(t) && variantType != null) {
-			var ct = ClassType.!(t);
-			if (ct.classDecl.isVariantCase() && TypeSystem.isSubtype(ct, variantType)) {
-				var tag = ct.classDecl.variantTag;
-				var vc = variantType.classDecl.cases[tag];
-				pat.variantCase = vc;
-				return addVariantPattern(pat, vc);
+			_ => if (covered != null && ClassType.?(t)) {
+				var ct = ClassType.!(t), caseDecl = ct.classDecl.variantCase;
+				if (caseDecl != null) return addVariantPattern(pat, caseDecl);
+				// TODO: handle data types (no cases, only params)
 			}
 		}
 	}
 	def addDefaultCase(c: MatchCase) {
-		if (default != null && default != c) {
-			MatchError(c.range(), "duplicate default case", default.range());
+		if (stmt.defcase != null && stmt.defcase != c) {
+			MatchError(c.range(), "duplicate default case", stmt.defcase.patterns.range());
 		}
-		default = c;
+		stmt.defcase = c;
+		c.isDefault = true;
 	}
 	def end(stmt: MatchStmt) {
-		if (covered == null) return;
-		if (default != null) {
-			for (p in covered) {
-				if (p == null) return;
-			}
-			tc.errAtRange(default.range()).set("UnreachableCode", "unreachable default case");
+		if (requiresDefault && stmt.defcase == null) {
+			return MatchError(stmt.range(),
+					Strings.format1("match on type %q requires a default case", variantType.render), null);
+		}
+		if (covered == null) return; // no case coverage to check
+		if (stmt.defcase != null) {
+			for (p in covered) if (p == null) return; // at least one uncovered case, which can reach default.
+			tc.errAtRange(stmt.defcase.range()).set("UnreachableCode", "unreachable default case");
 			return;
 		}
 		var buf: StringBuilder;
@@ -2470,9 +2717,9 @@ class MatchStmtVerifier(etype: Type, tc: TypeChecker) {
 			if (covered[i] == null) {
 				var t = if(variantType == null, enumType, variantType);
 				if (buf == null) buf = StringBuilder.new().put1("match on type %q does not cover:", t.render);
-				var name = if(variantType == null,
-					enumType.enumDecl.cases[i].name(),
-					variantType.classDecl.cases[i].name());
+				var name = "<unknown>";
+				if (variantType != null && variantType.classDecl.cases != null) name = variantType.classDecl.cases[i].name();
+				if (enumType != null) name = enumType.enumDecl.cases[i].name();
 				buf.puts(" ").puts(name);
 			}
 		}
@@ -2485,6 +2732,7 @@ class MatchStmtVerifier(etype: Type, tc: TypeChecker) {
 		return enumType != null;
 	}
 	def allCovered() -> bool {
+		if (stmt.defcase != null) return true;
 		if (covered == null) return false;
 		for (p in covered) if (p == null) return false;
 		return true;

@@ -225,7 +225,7 @@ component TypeSystem {
 					return Conversion.ILLEGAL_EXCEPT_NULL;
 				}
 			}
-			x: OopType => match (yt) {
+			x: AnyRefType => match (yt) {
 				y: ArrayType => return Conversion.CAST_ARRAY;
 				y: ClassType => return if(V3.isVariant(y), Conversion.CAST_VARIANT, Conversion.CAST_CLASS);
 				y: FuncType => {
@@ -520,8 +520,8 @@ component TypeSystem {
 		if (TypeVarType.?(toType)) return TypeCast.UNKNOWN_CAST;
 		if (TypeVarType.?(fromType)) return TypeCast.UNKNOWN_CAST;
 		if (V3.isClass(toType)) {
-			if (fromType == Null.TYPE) return if(V3.isVariant(toType), TypeCast.THROW, TypeCast.TRUE);
-			if (OopType.?(fromType)) return if(V3.isVariant(toType), TypeCast.VARIANT_CAST, TypeCast.CLASS_CAST);
+			if (fromType == Null.TYPE) return if(V3.isVariant(toType), TypeCast.THROW, TypeCast.NULL);
+			if (AnyRefType.?(fromType)) return if(V3.isVariant(toType), TypeCast.VARIANT_CAST, TypeCast.CLASS_CAST);
 			if (fromType.typeCon.kind != toType.typeCon.kind) return TypeCast.THROW;
 			var ftc = ClassType.!(fromType), ttc = ClassType.!(toType);
 			var fd = ftc.getDepth(), td = ttc.getDepth();
@@ -540,20 +540,22 @@ component TypeSystem {
 		if (V3.isTuple(fromType) && V3.isTuple(toType)) {
 			return newTupleCast(fromType, toType);
 		}
-		if (V3.isFunction(fromType)) {
-			if (fromType == Null.TYPE) return TypeCast.TRUE;
-			if (V3.isFunction(toType)) {
-				// check param and return types
-				if (fromType.open() || toType.open()) return TypeCast.UNKNOWN_CAST;
+		if (V3.isFunction(toType)) {
+			// check param and return types
+			if (fromType == Null.TYPE) return TypeCast.NULL;
+			if (fromType.open() || toType.open()) return TypeCast.UNKNOWN_CAST;
+			if (AnyFuncType.?(fromType)) return TypeCast.FUNC_CAST;
+			if (V3.isFunction(fromType)) {
 				var fl = fromType.nested, tl = toType.nested;
 				if (!TypeSystem.isSubtype(fl.tail.head, tl.tail.head)) return TypeCast.THROW;
 				if (!TypeSystem.isSubtype(tl.head, fl.head)) return TypeCast.THROW;
 				return TypeCast.TRUE;
 			}
+			return TypeCast.THROW;
 		}
 		if (V3.isArray(toType)) {
-			if (fromType == Null.TYPE) return TypeCast.TRUE;
-			if (OopType.?(fromType)) return TypeCast.TRUE; // TODO: array downcast
+			if (fromType == Null.TYPE) return TypeCast.NULL;
+			if (AnyRefType.?(fromType)) return TypeCast.TRUE; // TODO: array downcast
 			var tt = ArrayType.!(toType);
 			match (fromType) {
 				ft: ArrayType => if (!tt.writeable) {
@@ -588,7 +590,7 @@ component TypeSystem {
 		}
 		if (isEnumToSet(fromType, toType)) return TypeCast.ENUM_TO_SET;
 		if (V3.isRange(toType)) {
-			if (fromType == Null.TYPE) return TypeCast.TRUE;
+			if (fromType == Null.TYPE) return TypeCast.NULL;
 			if (V3.isArray(fromType)) {
 				return maybeCast(fromType.nested.head, toType.nested.head, TypeCast.RANGE_PROMOTE_ARRAY, TypeCast.THROW);
 			}
@@ -605,7 +607,7 @@ component TypeSystem {
 		if (V3.isRef(fromType)) {
 			if (isSubtype(fromType, toType)) return TypeCast.TRUE;
 		}
-		if (OopType.?(fromType) || AnyFuncType.?(fromType)) {
+		if (AnyRefType.?(fromType) || AnyFuncType.?(fromType)) {
 			match (toType) {
 				y: FuncType => {
 					if(y.typeCon.kind == Kind.FUNCREF) return TypeCast.TRUE; // TODO: funcref cast
@@ -613,11 +615,6 @@ component TypeSystem {
 			}
 		}
 		return TypeCast.THROW;
-	}
-	def maybeQuery(t1: Type, t2: Type, eq: TypeQuery, neq: TypeQuery) -> TypeQuery {
-		if (t1 == t2) return eq;
-		if (TypeSystem.maybeEqual(t1, t2)) return TypeQuery.UNKNOWN_QUERY;
-		return neq;
 	}
 	def maybeCast(t1: Type, t2: Type, eq: TypeCast, neq: TypeCast) -> TypeCast {
 		if (t1 == t2) return eq;
@@ -645,6 +642,7 @@ component TypeSystem {
 enum TypeCast {
 	UNKNOWN_CAST,
 	TRUE,
+	NULL,
 	SUBSUME,
 	THROW_IF_NOT_NULL,
 	THROW,
@@ -657,6 +655,7 @@ enum TypeCast {
 	FLOAT_CAST_D,
 	CLASS_CAST,
 	VARIANT_CAST,
+	FUNC_CAST,
 	TUPLE_CAST,
 	ENUM_TO_SET,
 	RANGE_PROMOTE_ARRAY

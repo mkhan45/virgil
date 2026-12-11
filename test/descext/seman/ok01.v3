@@ -1,0 +1,5 @@
+//@seman
+class D describes C { }
+class C descriptor D { }
+
+def brand: (D, int, int) -> void = CiRuntime.setDescriptorExtension<D>;

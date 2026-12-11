@@ -1,0 +1,12 @@
+//@execute 0=1; 1=1; 2=1
+type A {
+    case _;
+    def kind() -> int { return 1; }
+}
+type B extends A { case P; case Q; }
+def main(arg: int) -> int {
+    var a: A;
+    if (arg == 1) a = B.P;
+    if (arg == 2) a = B.Q;
+    return a.kind();
+}

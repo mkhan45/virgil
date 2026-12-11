@@ -130,18 +130,38 @@ class MachRegSet {
 	def names: Array<string>;		// names of each register and set
 	def regClasses: Array<byte>;		// registers in each class
 	def scratch: Array<byte>;		// scratch registers by register class
+	// Number of registers at the end of each register class that graph coloring leaves
+	// free, as temporaries for operands of spilled variables; indexed by RegClass tag.
+	def colorReserve = Array<int>.new(RegClass.count);
 	def spillStart: int = regSets.length;
 	def callerStart: int;
 	def calleeStart: int;
 	def matrix = BitMatrix.new(physRegs + 1, regSets.length);
 	def IS_64: int = 0x40000000;
 	new(physRegs, regSets, names, regClasses, scratch, callerStart, calleeStart) {
+		for (i < colorReserve.length) colorReserve[i] = 2;
 		// compute the matrix of physical register / register set membership
 		for (i < regSets.length) {
 			var rs = regSets[i];
 			if (rs == null) continue;
 			for (r in rs) matrix[r, i] = true;
 		}
+	}
+	// Returns a copy of this register set with {reg} removed from every register set,
+	// so that neither register allocation nor code generation will use it.
+	def without(reg: byte) -> MachRegSet {
+		var sets = Array<Array<byte>>.new(regSets.length);
+		for (i < sets.length) {
+			var rs = regSets[i];
+			sets[i] = if(rs == null || i == reg, rs, Arrays.filter(rs, byte.!=(_, reg)));
+		}
+		var result = MachRegSet.new(physRegs, sets, names, regClasses, scratch, callerStart, calleeStart);
+		Arrays.copyInto(colorReserve, result.colorReserve, 0);
+		return result;
+	}
+	// Returns the number of registers of {regClass} that graph coloring may assign.
+	def numColors(regClass: RegClass) -> int {
+		return regSets[regClasses[regClass.tag]].length - colorReserve[regClass.tag];
 	}
 	def isInRegSet(loc: int, snum: int) -> bool {
 		if (loc < 1 || loc >= regSets.length) return false;
@@ -192,7 +212,16 @@ class MachCallConv {
 	def returnTypes: Array<Type>;	// return types
 	def retLocs: Array<int>;	// locations of return value(s)
 	def overflow: int;		// number of overflow stack arguments
+
 	new(regSet, paramTypes, paramLocs, returnTypes, retLocs, overflow) { }
+
+	// Returns true if any return value is in a slot in the caller's frame.
+	def anyCallerStackRet() -> bool {
+		for (j < retLocs.length) {
+			if (regSet.isStack(callerRet(j) & ~regSet.IS_64)) return true;
+		}
+		return false;
+	}
 	def callerParam(i: int) -> int {
 		return adjust(paramLocs[i], regSet.callerStart);
 	}
@@ -284,7 +313,7 @@ def CACHED_INT_IMMEDIATES = [
 ];
 
 // Basic algorithm for code generation.
-class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: MachDataWriter) {
+class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: MachDataWriter) extends SsaInstrVisitor {
 	def operands = Vector<Operand>.new();
 	def vars = Vector<VReg>.new();
 	var lowestMark: int;
@@ -410,7 +439,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 		for (i = block.prev; i != block; i = i.prev) {
 			// Skip instructions that are not live.
 			if (SsaPhi.?(i)) break;
-			if (!isLive(i, block) && i.facts.O_PURE) continue;
+			if (!isLive(i, block) && Facts.isRemovable(i.facts)) continue;
 			selectInstructions(block, i);
 			advanceCursor();
 		}
@@ -423,31 +452,26 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 	}
 	def selectInstructions(block: SsaBlock, i: SsaLink) {
 		// Dispatch to appropriate architecture-specific routine.
-		match (i) {
-			x: SsaApplyOp => visitApply(block, x);
-			x: SsaGoto => {
-				// Emit SSA-resolution moves for the successor if necessary.
-				emitPhiResolutionMoves(block, x.succs[0]);
-				visitGoto(block, x);
-			}
-			x: SsaIf => visitIf(block, x);
-			x: SsaReturn => visitReturn(block, x);
-			x: SsaSwitch => visitSwitch(block, x);
-			x: SsaThrow => visitThrow(block, x);
-			x: SsaCheckpoint => visitCheckpoint(x);
-			x: SsaNewVar => visitNewVar(x);
-			x: SsaDeleteVar => visitDeleteVar(x);
-			x: SsaUpdateVar => visitUpdateVar(x);
-			x: SsaProbe => ; // do nothing
-			_ => context.fail("invalid instruction type");
-		}
+		if (!SsaInstr.?(i)) return context.fail("invalid instruction type");
+		// Emit SSA-resolution moves for the successor of a goto if necessary.
+		if (SsaGoto.?(i)) emitPhiResolutionMoves(block, SsaGoto.!(i).succs[0]);
+		visit(SsaInstr.!(i));
+	}
+	def visitProbe(x: SsaProbe) {
+		// do nothing
+	}
+	def visitDefault(i: SsaInstr) {
+		context.fail("invalid instruction type");
+	}
+	def visitDefaultOp(op: Operator) {
+		context.fail1("unexpected opcode %s", op.opcode.name);
 	}
 	def visitCheckpoint(x: SsaCheckpoint) {
 		var label = Label.new();
-		emit2(ArchInstrs.ARCH_SOURCELINE, op(Operand.Label(null, label)), op(Operand.ExSource(null, x.source)));
+		emit2(ArchInstrs.ARCH_SOURCELINE, putOperand(Operand.Label(null, label)), putOperand(Operand.ExSource(null, x.source)));
 	}
 	def visitNewVar(x: SsaNewVar) {
-		op(Operand.NewVar(x.name, x.vtype));
+		putOperand(Operand.NewVar(x.name, x.vtype));
 		if (x.index != -1) useInt(x.index);
 		for (input in x.inputs) use(input.dest);
 		emitN(ArchInstrs.ARCH_NEWVAR);
@@ -541,7 +565,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 		for (o in i.operands) match (o) {
 			Def(vreg, constraint) => {
 				if (state > DEFS) context.fail("out of order def");
-				liveness[row, vreg.varNum] = false;
+				if (vreg != null) liveness[row, vreg.varNum] = false;
 				state = DEFS;
 			}
 			Overwrite(dst, use, constraint) => {
@@ -570,7 +594,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 				state = REFMAP;
 			}
 			Use(vreg, constraint) => {
-				liveness[row, vreg.varNum] = true;
+				if (vreg != null) liveness[row, vreg.varNum] = true;
 				state = USES;
 			}
 			_ => ;
@@ -728,7 +752,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 		if (vreg.isConst()) {
 			genMoveConstReg(SsaConst.!(vreg.ssa), Operand.Def(vreg, reg), vreg.regClass);
 		} else {
-			emit1(ArchInstrs.ARCH_RESTORE, op(Operand.Def(vreg, reg)));
+			emit1(ArchInstrs.ARCH_RESTORE, putOperand(Operand.Def(vreg, reg)));
 		}
 	}
 
@@ -839,7 +863,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 					var u = l.src;
 					if (SsaApplyOp.?(u)) {
 						match (SsaApplyOp.!(u).op.opcode) {
-							TupleGetElem(index) => proj[index] = u;
+							TupleGetElem(_, index) => proj[index] = u;
 							_ => ;
 						}
 					}
@@ -884,8 +908,8 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 	def usev0(vreg: VReg) {
 		operands.put(Operand.Use(upref(vreg), 0));
 	}
-	def op(op: Operand) {
-		operands.put(op);
+	def putOperand(o: Operand) {
+		operands.put(o);
 	}
 	def useReg(i: SsaInstr) {
 		var vreg = getVReg(i);
@@ -1006,9 +1030,6 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 		if (order.length == 1) return true;
 		return getVReg(i).block == curBlock;
 	}
-	def isSigned(op: Operator) -> bool {
-		return IntType.!(op.typeArgs[0]).signed;
-	}
 
 	// Instruction selection.
 	def visitEntry(params: Array<SsaParam>) {
@@ -1019,13 +1040,20 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 			else {
 				var vreg = getVReg(p), loc = frame.conv.callerParam(i);
 				dfnFixed(p, loc);
-				if (regSet.isStack(loc)) vreg.spill = loc;
+				// Reuse the caller's spill slot if this function wouldn't overwrite it with a return value.
+				if (regSet.isStack(loc) && !isReturnLoc(loc)) vreg.spill = loc;
 			}
 		}
 		emitN(ArchInstrs.ARCH_ENTRY);
 		advanceCursor();
 	}
-	def visitReturn(block: SsaBlock, i: SsaReturn) {
+	// Returns true if {loc} is one of the locations this method returns a value in.
+	private def isReturnLoc(loc: int) -> bool {
+		var conv = frame.conv;
+		for (j < conv.returnTypes.length) if (conv.callerRet(j) == loc) return true;
+		return false;
+	}
+	def visitReturn(i: SsaReturn) {
 		for (j < i.inputs.length) useFixed(i.inputs[j].dest, frame.conv.callerRet(j));
 		emitN(ArchInstrs.ARCH_RET);
 	}
@@ -1041,7 +1069,7 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 			if (!SsaApplyOp.?(l.src)) continue;
 			var apply = SsaApplyOp.!(l.src);
 			match (apply.op.opcode) {
-				TupleGetElem(index) => r[index] = apply;
+				TupleGetElem(_, index) => r[index] = apply;
 				_ => ;
 			}
 		}
@@ -1081,11 +1109,6 @@ class SsaMachGen(context: SsaContext, mach: MachProgram, regSet: MachRegSet, w: 
 	def genMoveLocLoc(src: Operand.Use, dst: Operand.Def, regClass: RegClass);
 	def genMoveConstReg(val: SsaConst, dst: Operand.Def, regClass: RegClass);
 	def genMoveConstStack(val: SsaConst, dst: Operand.Def, regClass: RegClass);
-	def visitApply(block: SsaBlock, i: SsaApplyOp);
-	def visitThrow(block: SsaBlock, i: SsaThrow);
-	def visitIf(block: SsaBlock, i: SsaIf);
-	def visitSwitch(block: SsaBlock, i: SsaSwitch);
-	def visitGoto(block: SsaBlock, target: SsaGoto);
 	def assemble(opcode: int, x: Array<Operand>);
 }
 // Helper class for rendering architecture-specific machine instructions.
@@ -1157,14 +1180,23 @@ class ArchInstrBuffer(codegen: SsaMachGen, prog: Program, regSet: MachRegSet) ex
 				putNamedInstr(indent + 1, "set_shadowstack_ptr", a);
 			}
 			ArchInstrs.ARCH_SAVE => {
-				var u = Operand.Use.!(a[0]);
-				putIndent(indent + 1);
-				puts("save ");
-				if (u.vreg == null) red().puts("<null>");
-				else yellow().puts(regSet.identify(u.vreg.spill)).end();
-				puts(", ");
-				putVReg("use", u.vreg);
-				putConstraint(u.constraint);
+				// Shadow Stack save
+				if (a.length == 3 && Operand.isImm(a[0]) && Operand.Use.?(a[1]) && Operand.Use.?(a[1])) {
+					// See genShadowStackSave
+					putIndent(indent + 1);
+					puts("save ");
+					putOperands(a);
+				} else {
+					// Normal save 
+					var u = Operand.Use.!(a[0]);
+					putIndent(indent + 1);
+					puts("save ");
+					if (u.vreg == null) red().puts("<null>");
+					else yellow().puts(regSet.identify(u.vreg.spill)).end();
+					puts(", ");
+					putVReg("use", u.vreg);
+					putConstraint(u.constraint);
+				}
 			}
 			ArchInstrs.ARCH_RESTORE => {
 				var d = Operand.Def.!(a[0]);
@@ -1322,16 +1354,19 @@ class ArchInstrBuffer(codegen: SsaMachGen, prog: Program, regSet: MachRegSet) ex
 // Generates machine code for all aspects of the program, including the main
 // stub, fatal stubs, and SSA methods.
 class MachBackend(compiler: Compiler, prog: Program, mach: MachProgram, w: MachDataWriter) {
-	def alwaysGc: bool = CLOptions.RT_TEST_GC.get();
+	var alwaysGc: bool = CLOptions.RT_TEST_GC.get();
 	var ri_gc: IrMethod;
 	var ri_signal: IrMethod;
 	def context = SsaContext.new(compiler, prog);
+	def threadRegister = mach.runtime.typeCon.threadRegister;
 	new() {
 		if (CLOptions.RT_GC.get()) {
 			mach.allocStub = Addr.new(mach.codeRegion, null, 0);
 			ri_gc = mach.runtime.getRiGc();
+			// the {CiTest.forceGc()} stub is only possible with a runtime GC method
+			if (ri_gc != null) mach.gcStub = Addr.new(mach.codeRegion, null, 0);
 		}
-		if (ri_gc == null && alwaysGc) return prog.ERROR.fail("RiRuntime.gc method needed for gc test mode");
+		if (alwaysGc && ri_gc == null) alwaysGc = false;
 		ri_signal = mach.runtime.getRiSignal();
 		if (ri_signal != null) mach.signalStub = Addr.new(mach.codeRegion, null, 0);
 	}
@@ -1349,8 +1384,18 @@ class MachBackend(compiler: Compiler, prog: Program, mach: MachProgram, w: MachD
 			genAllocStub();
 			w.bindSize(mach.allocStub);
 		}
+		// Generate the forced-GC stub, used by {CiTest.forceGc()}
+		if (mach.gcStub != null) {
+			w.atEnd().align(mach.code.addrAlign.size);
+			w.bind(mach.gcStub);
+			genGcStub();
+			w.bindSize(mach.gcStub);
+		}
 
 		// Generate code for SSA methods
+		var releaseSsa = CLOptions.RELEASE_SSA.val && !compiler.DebugSymbol;
+		var mainSpec = prog.getMain();
+		var mainMeth = if(mainSpec != null, mainSpec.asMethod());
 		var methods = prog.ir.methods;
 		var code = mach.code;
 		for (i < methods.length) {
@@ -1361,6 +1406,8 @@ class MachBackend(compiler: Compiler, prog: Program, mach: MachProgram, w: MachD
 			if (CLOptions.PRINT_CODEGEN_TIME.val) context.time("codegen", genCodeFromSsa, ());
 			else genCodeFromSsa();
 			w.atEnd().bindSize(addr);
+			// the stubs generated below still need these three graphs
+			if (releaseSsa && m != ri_gc && m != ri_signal && m != mainMeth) m.ssa = null;
 			if (CLOptions.PRINT_BIN.get()) {
 				Terminal.put2("%q: %d bytes\n", m.renderLong, addr.size);
 				w.render(start, addr.size, Terminal.buf);
@@ -1398,6 +1445,7 @@ class MachBackend(compiler: Compiler, prog: Program, mach: MachProgram, w: MachD
 	//=={ Architecture-specific routines }===================================
 	def genEntryStub();
 	def genAllocStub();
+	def genGcStub();
 	def genCodeFromSsa();
 	def genSignalHandlerStub();
 	def genFatalStub(ex: string, addr: Addr);

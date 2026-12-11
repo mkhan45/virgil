@@ -114,7 +114,7 @@ def renderNull(buf: StringBuilder) -> StringBuilder {
 
 def initVariantE() -> ClassType {
 	var idE = VstIdent<TypeParamType>.new(Token.new("<test>", "E", 0, 0), 0, null);
-	var desugaring = VariantDesugaring.new(false, idE, null);
+	var desugaring = VariantDesugaring.new(false, idE, null, null);
 
 	var declF = desugaring.synthesizeVariantCaseMember(
 		VstIdent.new(Token.new("<test>", "F", 0, 0), 0, null), null, null).decl;
@@ -552,7 +552,7 @@ def testNewTypeCast(t: TypeSystemTester) {
 	for (c in classes) {
 		Y(c, c);
 		N(c, NULL);
-		Y(NULL, c);
+		t.assertTypeCast(TypeCast.NULL, NULL, c);
 		M(PARAM_P, c);
 		M(c, PARAM_Q);
 		t.assertTypeCast(TypeCast.THROW, c, Void.TYPE);
@@ -589,7 +589,7 @@ def testNewTypeCast(t: TypeSystemTester) {
 	def AA = aOf(A), AB = aOf(B), AX = aOf(X);
 
 	Y(AA, AA);
-	Y(NULL, AA);
+	t.assertTypeCast(TypeCast.NULL, NULL, AA);
 	N(A, AB);
 	N(B, AA);
 	N(X, AA);

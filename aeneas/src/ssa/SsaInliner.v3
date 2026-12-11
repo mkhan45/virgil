@@ -50,27 +50,30 @@ class SsaInliner extends SsaRebuilder {
 
 		instrMap.reset(target);
 		newGraph = context.graph;
-		curBlock = SsaBuilder.new(context, newGraph, callerBlock);
+		ssa = SsaBuilder.new(context, newGraph, callerBlock);
 
-		if (call.op.opcode.tag == Opcode.ClassAlloc.tag) {
+		// A lowered call passes the function address before the arguments.
+		var args: Range<SsaDfEdge> = call.inputs;
+		if (call.op.opcode.tag == Opcode.CallAddress.tag) args = args[1 ...];
+		if (call.op.opcode.tag == Opcode.ClassNew.tag) {
 			// constructor call; insert an allocation with no method
-			var op = V3Op.newEmptyClassAlloc(call.op.typeArgs[0]);
-			var receiver = curBlock.add(op, [], Fact.V_NON_ZERO);
+			var op = Opcode.ClassAlloc(ClassType.!(Opcode.ClassNew.!(call.op.opcode).spec.receiver)).op();
+			var receiver = ssa.add(op, [], Fact.V_NON_ZERO);
 			instrMap[target.params[0]] = receiver; // don't transfer non-null facts
-			mapNonReceiverParams(target.params[1 ...], call.inputs);
+			mapNonReceiverParams(target.params[1 ...], args);
 		} else if (V3.isComponent(inlinee.receiver)) {
 			// component call; use null receiver
 			map1(target.params[0], newGraph.nullConst(inlinee.receiver));
-			mapNonReceiverParams(target.params[1 ...], call.inputs[1 ...]);
+			mapNonReceiverParams(target.params[1 ...], args[1 ...]);
 		} else {
 			// class/variant method call; insert null check if necessary
-			var receiver = call.input0();
-			if (V3Op.needsNullCheck(call, receiver)) {
-				curBlock.source = call.source;
-				curBlock.opNullCheck(inlinee.receiver, receiver);
+			var receiver = args[0].dest;
+			if (!V3.isVariant(inlinee.receiver) && Facts.needsNullCheck(call, receiver)) {
+				ssa.source = call.source;
+				ssa.opNullCheck(inlinee.receiver, receiver);
 			}
 			instrMap[target.params[0]] = receiver; // XXX: transfer flow-sensitive non-nullness
-			mapNonReceiverParams(target.params[1 ...], call.inputs[1 ...]);
+			mapNonReceiverParams(target.params[1 ...], args[1 ...]);
 		}
 		// determine whether a simple or a complex inline is necessary
 		var targetStart = target.startBlock;
@@ -96,7 +99,7 @@ class SsaInliner extends SsaRebuilder {
 			// collapse tuple arguments into one parameter
 			var p = params[0];
 			var vt = inlinee.instantiateType(p.vtype);
-			var tupleArg = curBlock.opTupleCreate(vt, Arrays.map(Ranges.dup(args), SsaDfEdge.getDest)); // XXX
+			var tupleArg = ssa.opTupleCreate(vt, Arrays.map(Ranges.dup(args), SsaDfEdge.getDest)); // XXX
 			inlinedInstrs++;
 			map1(p, tupleArg);
 		} else if (args.length == 1) {
@@ -106,7 +109,7 @@ class SsaInliner extends SsaRebuilder {
 			var nargs = Array<SsaInstr>.new(params.length);
 			var a = args[0].dest;
 			for (i < params.length) {
-				map1(params[i], curBlock.opTupleGetElem(vt, i, a));
+				map1(params[i], ssa.opTupleGetElem(vt, i, a));
 				inlinedInstrs++;
 			}
 		} else {
@@ -116,8 +119,8 @@ class SsaInliner extends SsaRebuilder {
 	// inline a simple, straight-line method directly into this block
 	def inlineSimple(targetStart: SsaBlock) {
 		blocks = 1;
-		contBlock = curBlock;
-		genInstrs(targetStart);
+		contBlock = ssa;
+		visitBlock(targetStart);
 		if (returns == null) return killContinuation();
 		// replace call instruction with return value(s)
 		var rv = returns.head.1;
@@ -169,12 +172,12 @@ class SsaInliner extends SsaRebuilder {
 		for (i = contInstrs; i != null; i = i.next) {
 			if (SsaInstr.?(i)) SsaInstr.!(i).kill();
 		}
-		SsaCfOptimizer.new(context).killSuccs(contEnd.succs);
+		Ssa.killSuccs(contEnd.succs);
 		contBlock = null;
 	}
-	def genApplyOp(oi: SsaApplyOp) {
+	def visitApplyOp(oi: SsaApplyOp) {
 		var op = oi.op.subst(inlinee.instantiateType);
-		var ni = curBlock.at(newSource(oi.source)).addApplyF(op, genRefs(oi.inputs), oi.facts);
+		var ni = ssa.at(newSource(oi.source)).addApplyF(op, genRefs(oi.inputs), oi.facts);
 		if (ni != null) {
 			map1(oi, ni);
 			inlinedInstrs++;
@@ -184,25 +187,25 @@ class SsaInliner extends SsaRebuilder {
 			instrMap[oi] = newGraph.nullConst(vtype);
 		}
 	}
-	def genReturn(oi: SsaReturn) {
+	def visitReturn(oi: SsaReturn) {
 		var inputs = oi.inputs, rv: SsaInstr;
 		if (inputs.length == 0) {
 			rv = newGraph.nop();
 		} else if (inputs.length == 1) {
 			rv = genRef1(inputs[0]);
 		} else {
-			rv = curBlock.addApply(null, V3Op.newTupleCreate(inlinee.getReturnType()), genRefs(inputs));
+			rv = ssa.addApply(null, Opcode.TupleCreate(TupleType.!(inlinee.getReturnType())).op(), genRefs(inputs));
 			inlinedInstrs++;
 		}
-		if (curBlock.block != callerBlock) {
-			curBlock.addGoto(contBlock.block);
-			returns = List.new((curBlock.block.succ(0), rv), returns);
+		if (ssa.block != callerBlock) {
+			ssa.addGoto(contBlock.block);
+			returns = List.new((ssa.block.succ(0), rv), returns);
 		} else {
 			returns = List.new((null, rv), returns);
 		}
 	}
-	def genThrow(oi: SsaThrow) {
-		curBlock.addThrow(newSource(oi.source), oi.exception);
+	def visitThrow(oi: SsaThrow) {
+		ssa.addThrow(newSource(oi.source), oi.exception);
 		inlinedInstrs++;
 	}
 	def newSource(source: Source) -> Source {
@@ -237,9 +240,11 @@ class SsaEarlyInliner(context: SsaContext, compilation: Compilation, gen: VstSsa
 		}
 		if (inlines > 0) {
 			context.printSsa("Inlined");
-			var verifier = SsaGraphVerifier.new(context);
-			verifier.allowDeadNodes = true; // TODO: dead nodes leftover from Vst -> SSA
-			verifier.verify(); // XXX: introduce verification option?
+			if (context.shouldVerifySsa()) {
+				var verifier = SsaGraphVerifier.new(context);
+				verifier.allowDeadNodes = true; // TODO: dead nodes leftover from Vst -> SSA
+				verifier.verify();
+			}
 		}
 	}
 	def tryInlining(block: SsaBlock) {
@@ -251,12 +256,9 @@ class SsaEarlyInliner(context: SsaContext, compilation: Compilation, gen: VstSsa
 			var apply = SsaApplyOp.!(instr);
 			var inlinee: IrSpec;
 			match (apply.op.opcode) {
-				CallMethod(method) => inlinee = V3Op.extractIrSpec(apply.op, method);
-				CallClassMethod(method) => inlinee = V3Op.extractIrSpec(apply.op, method);
-				ClassAlloc(method) => {
-					if (method == null) continue;
-					inlinee = V3Op.extractIrSpec(apply.op, method);
-				}
+				CallMethod(spec) => inlinee = spec;
+				CallClassMethod(spec) => inlinee = spec;
+				ClassNew(spec) => inlinee = spec;
 				_ => continue;
 			}
 			if (!shouldInline(inlinee)) {

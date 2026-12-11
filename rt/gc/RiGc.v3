@@ -12,70 +12,107 @@ component RiGc {
 	def CTRL_RED	 = "\x1B[0;31m";
 	def CTRL_CYAN	 = "\x1B[0;36m";
 
-	// Constants that enable/disable debugging and stats reporting. (Use -redef-field).
+	// Constants that enable/disable debugging. (Use -redef-field). See also GcStats.enabled.
 	def verbose   = false;
 	def debug     = false;
 	def paranoid  = false;
-	def stats     = false;
 
 	def INT_SIZE  = 4;
 	def REF_SIZE  = Pointer.SIZE;
 	def OBJ_ALIGN = Pointer.SIZE;
 	def ARRAY_LENGTH_OFFSET = INT_SIZE;
 	def ARRAY_HEADER_SIZE = INT_SIZE + INT_SIZE;
-
+	// The metadata slots of a descriptor follow its reference-sized header.
+	def DESC_TID_OFFSET = REF_SIZE;                 // must match MachRuntime.descTidOffset
+	def DESC_REFMAP_OFFSET = REF_SIZE + INT_SIZE;   // must match MachRuntime.descRefmapOffset
+	def DESC_SIZE_OFFSET = REF_SIZE + 2 * INT_SIZE; // must match MachRuntime.descSizeOffset
+	
 	// Interface between the GC, stack scanning, and globals scanning.
 	var scanRoot: Pointer -> void;			// provided by GC
 	var rescanRoot: Pointer -> void;		// provided by GC
+	var reloc: Pointer -> Pointer;			// provided by GC
 	var scanStack: (Pointer, Pointer) -> void;	// provided by stack scanner
 	var scanGlobals: void -> void;			// provided by global scanner
 	var inGC: void -> bool;
+	var usedBytes: void -> long;			// total space currently used
+	var allocationHeadroom: void -> long;		// space allocatable before triggering GC
+
+	// Application callbacks.
+	var preGC: void -> void;			// user callback pre GC
+	var postGC: void -> void;			// user callback post GC
 
 	// Compute the size in bytes of the object pointed to by {oop}.
-	def objectSize(oop: Pointer) -> int {
+	def objectSize(maybeOop: Pointer) -> int {
+		var oop = maybeOop;
+		if (CiRuntime.FEATURE_TAGGED_REFS) {
+			if (!CiRuntime.isOop(maybeOop)) return 0; // nonref case
+			oop = CiRuntime.clearAuxTag(maybeOop);
+		}
+		
 		var tid = oop.load<int>();
-		// | 32	      tid	     0 |
-		// | typeid:30		  #0:2 | normal object
-		// | elemsize:30	  #1:2 | primitive array
-		// | #refmap:30	  	#2:2 | mixed array
-		// | #refsize:30	  #3:2 | reference array
-		match (tid & 3) {
-			0 => { // Normal object; use refmap in TYPE_TABLE.
-				var index = tid;
-				if (Pointer.SIZE == 8) index >>= 1; // TODO: 64-bit type maps
-				var refmap = (CiRuntime.GC_TYPE_TABLE + index).load<int>();
-				if ((refmap & 0x80000000) != 0) {
-					// extended entry
-					var refmap_loc = CiRuntime.GC_EXTMAPS + (INT_SIZE * (refmap & 0x7FFFFFFF));
-					return extmapSize(refmap_loc);
-				} else {
-					// normal entry
-					return refmapSize(refmap);
-				}
+		if (CiRuntime.FEATURE_DESCRIPTORS) {
+			// New encoding: 00=descriptor pointer, 01=simple, 10=prim array, 11=mixed array.
+			match (tid & 0b11) {
+				0b00 => return describedObjectSize(oop);
+				0b01 => return simpleObjectSize(oop, if(Pointer.SIZE == 8, (tid & 0xFFFFFFFC) >> 1, tid & 0xFFFFFFFC));
+				0b10 => return primArraySize(oop, tid >>> 2);
+				0b11 => return mixedArraySize(oop, tid >>> 2);
 			}
-			1 => { // Primitive array.
-				var length = (oop + ARRAY_LENGTH_OFFSET).load<int>(), elemscale = tid >>> 2;
-				return alignObject(ARRAY_HEADER_SIZE + elemscale * length);
-			}
-			2 => { // Mixed array.
-				var length = (oop + ARRAY_LENGTH_OFFSET).load<int>();
-				var refmap = tid >>> 2, elemscale: int;
-				if ((refmap & 0x20000000) != 0) {
-					// Extended entry.
-					var refmap_loc = CiRuntime.GC_EXTMAPS + (INT_SIZE * (refmap & 0x1FFFFFFF));
-					elemscale = extmapSize(refmap_loc);
-				} else {
-					// Normal entry.
-					elemscale = refmapSize(refmap);
-				}
-				return alignObject(ARRAY_HEADER_SIZE + elemscale * length);
-			}
-			3 => { // Reference array.
-				var length = (oop + ARRAY_LENGTH_OFFSET).load<int>();
-				return ARRAY_HEADER_SIZE + (REF_SIZE * length); // XXX: may need heap align
-			}
+			return invalidHeader(oop);
+		}
+		match (tid & 0b11) {
+			0b00 => return simpleObjectSize(oop, if(Pointer.SIZE == 8, tid >> 1, tid));
+			0b01 => return primArraySize(oop, tid >>> 2);
+			0b10 => return mixedArraySize(oop, tid >>> 2);
+			0b11 => return refArraySize(oop);
 		}
 		return invalidHeader(oop);
+	}
+	// Compute the size of a described object, whose field 0 points to its descriptor. The
+	// descriptor holds the size of the objects it describes in a reserved slot.
+	def describedObjectSize(oop: Pointer) -> int {
+		return getDescriptorSize(oop.load<Pointer>());
+	}
+	// Returns the reference map of objects described by the descriptor at {desc}, encoded like a
+	// compact type reference map (bit {i} = word {i} is a reference; highest bit = end of object).
+	def getDescriptorRefmap(desc: Pointer) -> int {
+		return (desc + DESC_REFMAP_OFFSET).load<int>();
+	}
+	// Returns the (aligned) size in bytes of objects described by the descriptor at {desc}.
+	def getDescriptorSize(desc: Pointer) -> int {
+		return (desc + DESC_SIZE_OFFSET).load<int>();
+	}
+	def simpleObjectSize(oop: Pointer, index: int) -> int {
+		var refmap = (CiRuntime.GC_TYPE_TABLE + index).load<int>();
+		if ((refmap & 0x80000000) != 0) {
+			// extended entry
+			var refmap_loc = CiRuntime.GC_EXTMAPS + (INT_SIZE * (refmap & 0x7FFFFFFF));
+			return extmapSize(refmap_loc);
+		} else {
+			// normal entry
+			return refmapSize(refmap);
+		}
+	}
+	def primArraySize(oop: Pointer, elemscale: int) -> int {
+		var length = (oop + ARRAY_LENGTH_OFFSET).load<int>();
+		return alignObject(ARRAY_HEADER_SIZE + elemscale * length);
+	}
+	def mixedArraySize(oop: Pointer, refmap: int) -> int {
+		var length = (oop + ARRAY_LENGTH_OFFSET).load<int>();
+		var elemscale: int;
+		if ((refmap & 0x20000000) != 0) {
+			// Extended entry.
+			var refmap_loc = CiRuntime.GC_EXTMAPS + (INT_SIZE * (refmap & 0x1FFFFFFF));
+			elemscale = extmapSize(refmap_loc);
+		} else {
+			// Normal entry.
+			elemscale = refmapSize(refmap);
+		}
+		return alignObject(ARRAY_HEADER_SIZE + elemscale * length);
+	}
+	def refArraySize(oop: Pointer) -> int {
+		var length = (oop + ARRAY_LENGTH_OFFSET).load<int>();
+		return ARRAY_HEADER_SIZE + (REF_SIZE * length); // XXX: may need heap align
 	}
 	// Compute the size in bytes from the highest 1 bit in {refmap}.
 	def refmapSize(refmap: int) -> int {
@@ -102,53 +139,75 @@ component RiGc {
 		return (-1 ^ (OBJ_ALIGN - 1)) & (size + OBJ_ALIGN - 1);
 	}
 	// Scan the object pointed to by {oop}, calling {scanRoot} for every reference in the object.
-	def scanObject(oop: Pointer) -> int {
+	def scanObject(maybeOop: Pointer) -> int {
+		var oop = maybeOop;
+		if (CiRuntime.FEATURE_TAGGED_REFS) {
+			if (!CiRuntime.isOop(maybeOop)) return 0; // nonref case
+			oop = CiRuntime.clearAuxTag(maybeOop);
+		}
+
 		var tid = oop.load<int>();
-		// | 32			     0 |
-		// | typeid:30		  #0:2 | normal object
-		// | elemsize:30	  #1:2 | primitive array
-		// | #refmap:30		  #2:2 | mixed array
-		// | #refsize:30	  #3:2 | reference array
-		match (tid & 3) {
-			0 => { // Normal object; use refmap in TYPE_TABLE.
-				var index = tid;
-				if (Pointer.SIZE == 8) index >>= 1; // TODO: 64-bit type maps
-				var refmap = (CiRuntime.GC_TYPE_TABLE + index).load<int>();
-				if ((refmap & 0x80000000) != 0) {
-					// Extended entry.
-					var refmap_loc = CiRuntime.GC_EXTMAPS + (INT_SIZE * (refmap & 0x7FFFFFFF));
-					return scanExtMap(refmap_loc, oop); // should be aligned to OBJ_ALIGN
-				} else {
-					// Normal entry.
-					return scanRefMap(refmap, oop); // should be aligned to OBJ_ALIGN
-				}
+		if (CiRuntime.FEATURE_DESCRIPTORS) {
+			// New encoding: 00=descriptor pointer, 01=simple, 10=prim array, 11=mixed array.
+			match (tid & 0b11) {
+				0b00 => return scanDescribedObject(oop);
+				0b01 => return scanSimpleObject(oop, if(Pointer.SIZE == 8, (tid & 0xFFFFFFFC) >> 1, tid & 0xFFFFFFFC));
+				0b10 => return scanPrimArray(oop, tid >>> 2);
+				0b11 => return scanMixedArray(oop, tid >>> 2);
 			}
-			1 => { // Primitive array.
-				var length = (oop + ARRAY_LENGTH_OFFSET).load<int>(), elemscale = tid >>> 2;
-				return alignObject(ARRAY_HEADER_SIZE + elemscale * length);
-			}
-			2 => { // Mixed array.
-				var length = (oop + ARRAY_LENGTH_OFFSET).load<int>();
-				var refmap = tid >> 2;
-				var p = oop + ARRAY_HEADER_SIZE;
-				if ((refmap & 0x20000000) != 0) { // XXX: do we really need big mixed arrays?
-					// Extended entry.
-					var refmap_loc = CiRuntime.GC_EXTMAPS + (INT_SIZE * (refmap & 0x1FFFFFFF));
-					for (i < length) p += scanExtMap(refmap_loc, p);
-				} else {
-					// Normal entry.
-					for (i < length) p += scanRefMap(refmap, p);
-				}
-				return int.!(p - oop);
-			}
-			3 => { // Reference array.
-				var length = (oop + ARRAY_LENGTH_OFFSET).load<int>();
-				var size = ARRAY_HEADER_SIZE + (REF_SIZE * length), end = oop + size;
-				for (p = oop + ARRAY_HEADER_SIZE; p < end; p = p + REF_SIZE) scanRoot(p);
-				return size; // XXX: heap alignment may be necessary
-			}
+			return invalidHeader(oop);
+		}
+		match (tid & 0b11) {
+			0b00 => return scanSimpleObject(oop, if(Pointer.SIZE == 8, tid >> 1, tid));
+			0b01 => return scanPrimArray(oop, tid >>> 2);
+			0b10 => return scanMixedArray(oop, tid >>> 2);
+			0b11 => return scanRefArray(oop);
 		}
 		return invalidHeader(oop);
+	}
+	def scanDescribedObject(oop: Pointer) -> int {
+		var desc = oop.load<Pointer>();
+		var refmap = 1 | getDescriptorRefmap(desc); // load refmap and set bit 0 (descriptor)
+		scanRefMap(refmap, oop); // scan object using extension reference map
+		return getDescriptorSize(desc);
+	}
+	def scanSimpleObject(oop: Pointer, index: int) -> int {
+		var refmap = (CiRuntime.GC_TYPE_TABLE + index).load<int>();
+		if ((refmap & 0x80000000) != 0) {
+			// Extended entry.
+			var refmap_loc = CiRuntime.GC_EXTMAPS + (INT_SIZE * (refmap & 0x7FFFFFFF));
+			return scanExtMap(refmap_loc, oop); // should be aligned to OBJ_ALIGN
+		} else {
+			// Normal entry.
+			return scanRefMap(refmap, oop); // should be aligned to OBJ_ALIGN
+		}
+	}
+	def scanPrimArray(oop: Pointer, elemscale: int) -> int {
+		var length = (oop + ARRAY_LENGTH_OFFSET).load<int>();
+		return alignObject(ARRAY_HEADER_SIZE + elemscale * length);
+	}
+	def scanMixedArray(oop: Pointer, refmap: int) -> int {
+		var length = (oop + ARRAY_LENGTH_OFFSET).load<int>();
+		if (refmap == 0b11) {
+			// Fast path: a reference array is a mixed array with exactly one reference element.
+			return scanRefArray(oop);
+		}
+		var p = oop + ARRAY_HEADER_SIZE;
+		if ((refmap & 0x20000000) != 0) { // XXX: do we really need big mixed arrays?
+			// Extended entry.
+			var refmap_loc = CiRuntime.GC_EXTMAPS + (INT_SIZE * (refmap & 0x1FFFFFFF));
+			for (i < length) p += scanExtMap(refmap_loc, p);
+		} else {
+			// Normal entry.
+			for (i < length) p += scanRefMap(refmap, p);
+		}
+		return int.!(p - oop);
+	}
+	def scanRefArray(oop: Pointer) -> int {
+		var length = (oop + ARRAY_LENGTH_OFFSET).load<int>();
+		var size = ARRAY_HEADER_SIZE + (REF_SIZE * length), end = oop + size;
+		for (p = oop + ARRAY_HEADER_SIZE; p < end; p = p + REF_SIZE) scanRoot(p);
+		return size; // XXX: heap alignment may be necessary
 	}
 	private def invalidHeader(oop: Pointer) -> int {
 		System.error("GcError", "Invalid object header");
@@ -212,7 +271,18 @@ component RiGc {
 		if (refmap == 0) return;
 		for (p = start; refmap != 1; p = p + REF_SIZE) {
 			var marked = (refmap & 1) != 0;
-			var oop = p.load<Pointer>();
+
+			var maybeOop = p.load<Pointer>();
+			if (!CiRuntime.isOop(maybeOop)) {
+				o.putp(maybeOop).puts(" not a ref | ");
+				refmap = refmap >>> 1;
+				continue;
+			}
+			var oop = maybeOop;
+			if (CiRuntime.FEATURE_TAGGED_REFS) {
+				oop = CiRuntime.clearAuxTag(maybeOop);
+			}
+
 			o.puts("@ ").putp(p).puts(" ").putc(if(marked, '*', ' ')).puts(" | ");
 
 			if (oop == Pointer.NULL) o.putp(oop).puts(" |\n");
@@ -227,16 +297,45 @@ component RiGc {
 	private def debugScanRef(oop: Pointer, color: string, region: string) {
 		OUT.puts(color).putp(oop).puts(CTRL_DEFAULT).puts(" | ").puts(region).ln();
 	}
-	// Fast routine to zero memory pointed to by {ptr}, ending at {end}.
+	// Fast routine to zero memory pointed to by {ptr}, ending at {end}, a whole number of words
+	// later. The main loop clears 8 words per iteration: without the global register allocator,
+	// as at -O1, a loop variable makes a round trip through the stack once per iteration.
 	def memClear(ptr: Pointer, end: Pointer) {
-		for (p = ptr; p < end; p = p + Pointer.SIZE) {
+		var p = ptr;
+		if (p >= end) return;
+		var bytes = end - p;
+		var bulk = p + (bytes - (bytes & (8 * Pointer.SIZE - 1)));
+		while (p < bulk) {
 			p.store(Pointer.NULL);
+			(p + Pointer.SIZE).store(Pointer.NULL);
+			(p + 2 * Pointer.SIZE).store(Pointer.NULL);
+			(p + 3 * Pointer.SIZE).store(Pointer.NULL);
+			(p + 4 * Pointer.SIZE).store(Pointer.NULL);
+			(p + 5 * Pointer.SIZE).store(Pointer.NULL);
+			(p + 6 * Pointer.SIZE).store(Pointer.NULL);
+			(p + 7 * Pointer.SIZE).store(Pointer.NULL);
+			p = p + 8 * Pointer.SIZE;
+		}
+		while (p < end) {
+			p.store(Pointer.NULL);
+			p = p + Pointer.SIZE;
 		}
 	}
 	// Fast memory copy routine that copies {size} bytes (in word-sized chunks) from {s} to {b}.
+	// The main loop copies 4 words per iteration, for the same reason as in {memClear}.
 	def memCopy(d: Pointer, s: Pointer, size: int) {
 		var dest = d, src = s;
 		var end = src + size;
+		if (src >= end) return;
+		var bulk = src + (size - (size & (4 * Pointer.SIZE - 1)));
+		while (src < bulk) {
+			dest.store(src.load<Pointer>());
+			(dest + Pointer.SIZE).store((src + Pointer.SIZE).load<Pointer>());
+			(dest + 2 * Pointer.SIZE).store((src + 2 * Pointer.SIZE).load<Pointer>());
+			(dest + 3 * Pointer.SIZE).store((src + 3 * Pointer.SIZE).load<Pointer>());
+			src = src + 4 * Pointer.SIZE;
+			dest = dest + 4 * Pointer.SIZE;
+		}
 		while (src < end) {
 			dest.store(src.load<Pointer>());
 			src = src + Pointer.SIZE;
@@ -255,14 +354,19 @@ component RiGc {
 	private var finalizers: RiGcFinalizerLink;
 	private var scanners: RiGcScannerLink;
 	private var survivingScanners: RiGcScannerLink;
+	private var weakRefs: RiGcWeakRefLink;
 
 	// Called by user applications to register a {callback} after the object {ref} is collected.
 	def registerFinalizer<R>(oop: R, callback: void -> void) {
+		// Allocate the link first: {oop} is a traced local, so a GC triggered here updates it.
+		var link = RiGcFinalizerLink.new(Pointer.NULL, null, callback);
 		Pointer.atContents(ptrs).store(oop); // unsafe type cast R -> Pointer
-		finalizers = RiGcFinalizerLink.new(ptrs[0], finalizers, callback);
+		link.pointer = ptrs[0];
+		link.next = finalizers;
+		finalizers = link;
 	}
 	// Called by the GC after finishing a GC cycle to run weak callbacks.
-	def runFinalizers(reloc: Pointer -> Pointer) {
+	def runFinalizers() {
 		var l = finalizers;
 		finalizers = null;
 		while (l != null) {
@@ -282,12 +386,16 @@ component RiGc {
 	// Called by user applications to register a {callback} to scan an object {oop} when
 	// it is determined reachable by the GC.
 	def registerScanner<R>(oop: R, callback: R -> void) {
+		// Allocate the link first: {oop} is a traced local, so a GC triggered here updates it.
+		var link = RiGcScannerLinkOf.new(Pointer.NULL, null, callback);
 		Pointer.atContents(ptrs).store(oop); // unsafe type cast R -> Pointer
-		scanners = RiGcScannerLinkOf.new(ptrs[0], scanners, callback);
+		link.pointer = ptrs[0];
+		link.next = scanners;
+		scanners = link;
 	}
 	// Called by the GC after finishing scanning to run any user application scanners for
 	// live objects.
-	def runScanners(reloc: Pointer -> Pointer) {
+	def runScanners() {
 		var l = scanners;
 		scanners = null;
 		while (l != null) {
@@ -318,8 +426,13 @@ component RiGc {
 		}
 		scanners = survivingScanners; // overwrite old scanners list with survivors only
 		survivingScanners = null;
+		for (l = weakRefs; l != null; l = l.next) {
+			l.pointer = reloc(l.pointer); // clear/reloc weak refs
+		}
+		weakRefs = null;
 	}
 }
+
 // A node in the list of on-collect finalizer callbacks.
 private class RiGcFinalizerLink(var pointer: Pointer, var next: RiGcFinalizerLink, callback: void -> void) { }
 
@@ -335,5 +448,43 @@ private class RiGcScannerLinkOf<R> extends RiGcScannerLink {
 	def scan() {
 		var oop = Pointer.atField(this.pointer).load<R>(); // unsafe cast Pointer -> R
 		callback(oop);
+	}
+}
+
+// Base class of weak references, which are cleared by the GC after reachability is complete.
+private class RiGcWeakRefLink {
+	var pointer: Pointer;
+	var next: RiGcWeakRefLink;
+	def scan() {
+		var np = RiGc.reloc(pointer);
+		if (np != Pointer.NULL) {
+			// referrent is live, eagerly update the slot
+			pointer = np;
+		} else {
+			// referrent is not live (yet), remember for possible clearing
+			this.next = RiGc.weakRefs;
+			RiGc.weakRefs = this;
+		}
+	}
+}
+
+// A general-purpose weak reference to an object. Weak references are not roots, so the
+// object referred to can be collected, which causes this reference to be set to null.
+class WeakRef<T> extends RiGcWeakRefLink {
+	// XXX: save a scanner link by special-casing in GC's scan() routine.
+	new() { RiGc.registerScanner<RiGcWeakRefLink>(this, RiGcWeakRefLink.scan); }
+
+	def set(r: T) -> this {
+		var slot = Pointer.atField(pointer);
+		slot.store<T>(r);
+	}
+	def get() -> T {
+		if (RiGc.inGC()) {
+			// If accessed during GC (e.g. by custom scan), upgrade to a strong ref.
+			var slot = Pointer.atField(pointer);
+			RiGc.rescanRoot(slot);
+		}
+		var slot = Pointer.atField(pointer);
+		return slot.load<T>();
 	}
 }

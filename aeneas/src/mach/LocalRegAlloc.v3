@@ -3,7 +3,7 @@
 
 // Local register allocator that spills everything to the stack between basic blocks.
 def verbose = false;
-def paranoid = true;
+def paranoid = false;
 class LocalRegAlloc(regSet: MachRegSet, codegen: SsaMachGen) {
 	def regState = RegState.new(regSet, codegen);
 	def parmoves = ParMoveDests.new();
@@ -19,7 +19,7 @@ class LocalRegAlloc(regSet: MachRegSet, codegen: SsaMachGen) {
 		while (cur != null) {
 			if (verbose) regState.dumpState("before instr");
 			if (verbose) Terminal.put(buf.putInstrV(cur).toString());
-			if (paranoid) regState.sanityCheck();
+			if (paranoid) regState.sanityCheck(codegen.context);
 			regState.pos++;
 			prev = cur.prev;
 			next = cur.next;
@@ -56,14 +56,16 @@ class LocalRegAlloc(regSet: MachRegSet, codegen: SsaMachGen) {
 			// process defs and kills
 			moves.clear();
 			// first pass on defs; free registers of anything defined in this instruction, but don't clear vreg.reg
+			// A Def or Use without a vreg names a fixed register outside of allocation.
 			for (j < operands.length) match (operands[j]) {
-				Def(vreg, constraint) 			=> regState.freeReg(vreg.reg, false);
+				Def(vreg, constraint) 			=> if (vreg != null) regState.freeReg(vreg.reg, false);
 				Overwrite(vreg, use, constraint) 	=> regState.freeReg(vreg.reg, false);
 				_ => ;
 			}
 			// second pass on defs; allocate (new) registers and shuffle into previous vreg.reg
 			for (j < operands.length) match (operands[j]) {
 				Def(vreg, constraint) => {
+					if (vreg == null) continue;
 					var loc = allocDefReg(vreg, constraint);
 					operands[j] = Operand.Def(vreg, loc);
 				}
@@ -93,6 +95,7 @@ class LocalRegAlloc(regSet: MachRegSet, codegen: SsaMachGen) {
 					}
 				}
 				Use(vreg, constraint) => {
+					if (vreg == null) continue;
 					var loc = allocUseReg(vreg, constraint);
 					operands[j] = Operand.Use(vreg, loc);
 				}
@@ -136,7 +139,7 @@ class LocalRegAlloc(regSet: MachRegSet, codegen: SsaMachGen) {
 				loc = reassignReg(vreg, findBestLoc(vreg.regClass, vreg.hint, constraint));
 			}
 		}
-		if (paranoid) regState.sanityCheck();
+		if (paranoid) regState.sanityCheck(codegen.context);
 		return loc;
 	}
 	def allocDefReg(vreg: VReg, constraint: int) -> int {
@@ -145,7 +148,7 @@ class LocalRegAlloc(regSet: MachRegSet, codegen: SsaMachGen) {
 		var loc = reassignReg(vreg, findBestLoc(vreg.regClass, prevReg, constraint));
 		if (prevReg != 0) moves.addRegMove(vreg, loc, prevReg);
 		if (vreg.spill != 0) moves.saves.put(vreg, loc, vreg.spill);
-		if (paranoid) regState.sanityCheck();
+		if (paranoid) regState.sanityCheck(codegen.context);
 		return loc;
 	}
 	def spillReg(reg: byte, next: ArchInstr) {

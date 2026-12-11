@@ -8,6 +8,7 @@ enum IrFlag {
 	F_NORM,			// the field is an element of a normalized field
 	F_POINTED_AT,		// subject of a Pointer.atField
 	F_OVERFLOW,		// created to handle overflow param/return
+	F_DESCRIPTOR,		// represents a descriptor field
 	// flags for methods
 	M_EQUALS,		// method is an equality comparator
 	M_OVERRIDDEN,		// method has been overridden in a subclass
@@ -27,6 +28,8 @@ enum IrFlag {
 	C_ALLOCATED,		// the class is allocated dynamically
 	C_HEAP,			// exists live in the heap
 	C_ENUM,			// this class represents an enum
+	C_HAS_DESCRIPTOR,	// has a descriptor
+	C_IS_DESCRIPTOR		// describes another class
 }
 
 // Base class for all IR classes, methods, and fields.
@@ -65,11 +68,20 @@ class IrClass extends IrItem {
 		if (IrMethod.?(m)) return p.methods.length > m.index && m == p.methods[m.index];
 		else return p.fields.length > m.index; // assume it's a field
 	}
+	def descriptorField() -> IrField { // XXX: linear search for descriptor field
+		for (f in fields) if (f != null && f.flags.F_DESCRIPTOR) return f;
+		return null;
+	}
 	def root(m: IrMethod) -> IrMethod {
 		for (c = parent; c != null && c.methods.length > m.index; c = c.parent) {
 			m = c.methods[m.index];
 		}
 		return m;
+	}
+	def getRepTag() -> int {
+		var r = this;
+		while (r.parent != null) r = r.parent;
+		return this.minClassId - r.minClassId;
 	}
 }
 // represents a member of a class, component, or variant
@@ -204,6 +216,9 @@ class IrSpec(receiver: Type, typeArgs: Array<Type>, member: IrMember) {
 		}
 		return true;
 	}
+	def subst(f: Type -> Type) -> IrSpec {
+		return IrSpec.new(f(receiver), Arrays.map(typeArgs, f), member);
+	}
 	def instantiateType(t: Type) -> Type {
 		if (t.open()) return getTypes().instantiateType(t);
 		return t;
@@ -261,14 +276,17 @@ class IrSpec(receiver: Type, typeArgs: Array<Type>, member: IrMember) {
 		var typeArgsList: List<TypeArgs>, methodTypeArgs: TypeArgs;
 		var recvTypeArgs = V3.getTypeArgs(receiver);
 		if (recvTypeArgs != null) typeArgsList = List.new(recvTypeArgs, null);
-		if (typeArgs.length > 1) {
-			methodTypeArgs = asMethod().typeArgs.copy(Arrays.range(typeArgs, 1, typeArgs.length));
-			typeArgsList = List.new(methodTypeArgs, typeArgsList);
+		if (IrMethod.?(member)) {
+			var m = IrMethod.!(member);
+			if (m.typeArgs != null) {
+				methodTypeArgs = m.typeArgs.copy(Arrays.range(typeArgs, 1, typeArgs.length));
+				typeArgsList = List.new(methodTypeArgs, typeArgsList);
+			}
 		}
 		return types = IrSpecTypes.new(typeArgsList, methodTypeArgs);
 	}
 	def getClosureReceiver() -> Type {
-		return if(V3.isComponent(receiver), Oop.TYPE, instantiateType(receiver));
+		return if(V3.isComponent(receiver), MachModule.getAnyRefType(), instantiateType(receiver));
 	}
 	def isPolymorphic() -> bool {
 		return getTypes().typeArgsList != null;
@@ -357,19 +375,6 @@ class IrModule {
 			ic = ic.parent;
 		}
 		return IrSpec.new(classType, Arrays.replace(irSpec.typeArgs, 0, classType), m);
-	}
-	def resolveVariantDefaultMethodImpl(irSpec: IrSpec) -> IrSpec {
-		var receiver = irSpec.receiver;
-		var superType = V3.getSuperType(receiver);
-		while (superType != null) {
-			receiver = superType;
-			superType = V3.getSuperType(receiver);
-		}
-		var variantDecl = V3.classDecl(receiver);
-		if (variantDecl.cases.length == 0) return irSpec;
-		var first = variantDecl.cases[0];
-		if (first == null) return irSpec;
-		return resolveMethodImpl(V3.getSyntheticVariantType(receiver, first), irSpec);
 	}
 	def setIrClass(ctype: Type, ic: IrClass) {
 		classMap[ctype] = ic;

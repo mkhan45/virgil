@@ -8,8 +8,7 @@ class Program {
 	// file and argument portions of the program
 	def ERROR = ErrorGen.new(15);		// error generator
 	var files: Array<string>;		// the input files
-	var inputs: Array<Array<byte>>;		// the input data
-	var args: Array<string>;		// input arguments
+	var inputs: Array<Array<byte>>;		// the input file contents
 	var opBuilder: IrOpMethodBuilder;
 	// static parts of the program
 	def typeCache = TypeCache.new();
@@ -26,9 +25,8 @@ class Program {
 	var wrappers: FunctionWrappers;
 
 	// dynamic portion of the program, including initialized state
-	var initState: Array<InitState>;
-	var compRecords: Array<Record>;
 	var strRecords: Array<Record>;
+	var state: State;
 	var recordCount: int;
 	var system: SystemCallState;
 	var wasmFuncId_imported = 0;
@@ -71,23 +69,8 @@ class Program {
 		}
 		return global;
 	}
-	def getComponentRecord(comp: VstComponent) -> Record {
-		if (compRecords == null) return null;
-		var index = comp.recordIndex;
-		if (index >= compRecords.length) return null;
-		return compRecords[index];
-	}
-	def setComponentRecord(comp: VstComponent, record: Record) {
-		var index = comp.recordIndex;
-		if (compRecords == null) {
-			compRecords = Array.new(index + 1);
-		} else if (index >= compRecords.length) {
-			compRecords = Arrays.grow(compRecords, index + 1);
-		}
-		compRecords[index] = record;
-	}
-	def resetComponentRecords() {
-		for (i < compRecords.length) compRecords[i] = null;
+	def getComponentRecord(decl: VstComponent) -> Record {
+		return state.getComponentRecord(decl);
 	}
 	def getStringRecord(sexpr: StringExpr) -> Record {
 		var record = strRecords[sexpr.recordIndex];
@@ -100,23 +83,27 @@ class Program {
 		return record;
 	}
 	def newRecord(rtype: Type, size: int) -> Record {
-		return Record.new(recordCount++, rtype, Array<Val>.new(size));
+		var record = Record.new(recordCount++, rtype, Array<Val>.new(size));
+		if (!V3.isVariant(rtype)) record.h0 = record.id | IS_SET_MASK; // non-variants have reference identity
+		return record;
+	}
+	def newDefaultRecord(rtype: Type, size: int) -> Record {
+		var record = Record.new(recordCount++, rtype, Array<Val>.new(size));
+		record.h0 = IS_SET_MASK | IS_DEFAULT_MASK;	// hash is 0 and never computed; may be recursive
+		return record;
 	}
 	def getDefaultValue(t: Type) -> Val {
 		match (t.typeCon.kind) {
-			VOID, BOOL, INT, FLOAT, ARRAY, COMPONENT, CLASS, OOP,
+			VOID, BOOL, INT, FLOAT, ARRAY, COMPONENT, CLASS, ANYREF,
 			CLOSURE, FUNCREF, ANYFUNC, ENUM, ENUM_SET, POINTER, REF, RANGE, RANGE_START => return Values.BOTTOM;
 			VARIANT => {
 				var prev = ir.getDefaultVal(t);
 				if (prev != null) return prev;
 				var ct = ClassType.!(t);
 				var decl = ct.classDecl;
-				if (decl.superclass == null) {
-					if (decl.cases.length > 0) t = decl.cases[0].decl.typeCon.create(t.nested);
-				}
+				if (decl.cases != null && decl.cases.length > 0) t = decl.cases[0].decl.typeCon.create(t.nested);
 				var ic = ir.makeIrClass(t);
-				var record = newRecord(t, ic.fields.length);
-				record.h0 = 0;
+				var record = newDefaultRecord(t, ic.fields.length);
 				ir.defaultValues[ct] = record;
 				ir.defaultValues[t] = record;
 				var typeArgs = ct.getTypeArgs();
@@ -131,7 +118,7 @@ class Program {
 				var prev = ir.getDefaultVal(t);
 				if (prev != null) return prev;
 				var at = Tuple.toTypeArray(t);
-				var tv = BoxVal.new(null, Array<Val>.new(at.length));	
+				var tv = BoxVal.new(Array<Val>.new(at.length));	
 				ir.defaultValues[t] = tv;
 				for (i < at.length) tv.values[i] = getDefaultValue(at[i]);
 				return tv;
@@ -174,35 +161,77 @@ class Program {
 // Representation of the program appropriate for the target, e.g. a machine.
 class TargetProgram(prog: Program) {
 }
-def EMPTY_HASH = -1;
-def RECURSIVE_HASH = -2;
 // Represents an object or an array in the program
-class Record(id: int, rtype: Type, values: Array<Val>) extends Val {
-	private var h0: int = EMPTY_HASH;
-	
+def IS_SET_MASK		= 0x8000_0000;
+def IS_DEFAULT_MASK	= 0x4000_0000;
+def HASH_MASK		= 0x3FFF_FFFF;
+// A reference to a record with additional tag bits OR'ed into its address, which arises
+// from packing variants into tagged references.
+class TaggedRecord(record: Record, tag: long) extends Val {
 	def equals(other: Val) -> bool {
-		if (other == this) return true;
-		if (!V3.isVariant(rtype)) return false;
-		match (other) {
-			that: Record => {
-				if (this.rtype != that.rtype) return false;
-				if (this.hash() != that.hash()) return false;
-				return Values.deepEqual(this.values, that.values);
-			}
-		}
-		return false;
+		if (!TaggedRecord.?(other)) return false;
+		var that = TaggedRecord.!(other);
+		return that.tag == this.tag && that.record == this.record;
 	}
 	def hash() -> int {
-		if (h0 >= 0) return h0;
-		if (h0 == RECURSIVE_HASH) return h0 = 0;
-		if (!V3.isVariant(rtype)) return h0 = id;
-		var c = 0;
-		h0 = RECURSIVE_HASH;
-		for (i < values.length) {
-			var v = values[i];
-			if (v != null) c += v.hash() * (33 + i);
+		return record.hash() + int.view(tag);
+	}
+}
+class Record(id: int, rtype: Type, values: Array<Val>) extends Val {
+	private var h0: int; // contains hash and is_set and is_default bits
+
+	def isDefault() -> bool {
+		return (h0 & IS_DEFAULT_MASK) != 0;
+	}
+	def equals(other: Val) -> bool {
+		if (!V3.isVariant(rtype)) return other == this;	// reference identity
+		if (other == null) return isDefault() || Values.deepEqualBottom(values);
+		if (!Record.?(other)) return false;
+		var that = Record.!(other);
+		if (this.rtype != that.rtype) return false;
+		if (this.isDefault()) return that.isDefault() || Values.deepEqualBottom(that.values);	// never walk into a default
+		if (that.isDefault()) return Values.deepEqualBottom(this.values);			// ditto
+		return Values.deepEqual(this.values, that.values);
+	}
+	def hash() -> int {
+		if ((h0 & IS_SET_MASK) != 0) return h0 & HASH_MASK;	// hash already computed, done
+		var hc = Arrays.hash(0, values, Values.hash);		// hash field values
+		if (hc != 0) hc ^= rtype.hash;				// != 0 implies not default value; include type's hash
+		var r = hc & HASH_MASK;					// usable part of the hash
+		h0 = IS_SET_MASK | r;					// save hash
+		return r;						// return usable part of the hash
+	}
+	def identical(other: Val) -> bool {
+		if (other == this) return true;
+		if (other == null) return false; // a record is an object reference and is never null
+		if (!Record.?(other)) return false;
+		var that = Record.!(other);
+		if (this.rtype != that.rtype) return false;
+		if (this.hash() != that.hash()) return false;	// hash != implies not identical
+		return Values.deepIdentical(this.values, that.values);
+	}
+}
+// Global or thread local state for a program.
+class State(program: Program) {
+	var initState: Array<InitState>;
+	var compRecords: Array<Record>;
+
+	def getComponentRecord(comp: VstComponent) -> Record {
+		if (compRecords == null) return null;
+		var index = comp.recordIndex;
+		if (index >= compRecords.length) return null;
+		return compRecords[index];
+	}
+	def setComponentRecord(comp: VstComponent, record: Record) {
+		var index = comp.recordIndex;
+		if (compRecords == null) {
+			compRecords = Array.new(index + 1);
+		} else if (index >= compRecords.length) {
+			compRecords = Arrays.grow(compRecords, index + 1);
 		}
-		if (c != 0) c += rtype.hash;
-		return h0 = int.max & c;
+		compRecords[index] = record;
+	}
+	def resetComponentRecords() {
+		for (i < compRecords.length) compRecords[i] = null;
 	}
 }

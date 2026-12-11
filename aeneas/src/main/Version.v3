@@ -3,6 +3,7 @@
 
 // Updated by VCS scripts. DO NOT EDIT.
 component Version {
-	def version: string = "III-11.1920";
+	def UNSTABLE = true;
+	def version: string = "III-13.2022";
 	var buildData: string;
 }

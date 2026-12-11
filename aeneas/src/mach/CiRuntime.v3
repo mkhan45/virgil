@@ -62,38 +62,6 @@ component CiRuntimeModule {
 	def getAddressWidth(ptrType: PointerType) -> byte {
 		return if(ptrType.width==32, 32, 48);
 	}
-	// Returns a tuple containing the IntType for the (lowerTagType, upperTagType)
-	def getTagTypesForPtr(ptrType: PointerType) -> (IntType, IntType) {
-		// subtract 1 for the RefTag bit
-		def ptrNumBytes: u32 = ptrType.byteSize;
-		def unusedBitsFromAlign = Ints.log2Ceil(ptrNumBytes);
-		def numLowerTagBits = if(unusedBitsFromAlign == 0, 0, unusedBitsFromAlign - 1);
-		def lowerTagType = Int.getType(false, numLowerTagBits);
-		def numBitsBeforeUpperTag = getAddressWidth(ptrType);
-		def upperTagType = Int.getType(false, ptrType.width - numBitsBeforeUpperTag);
-		return (lowerTagType, upperTagType);
-	}
-	// Returns a mask where tag bits are zero'd out. 
-	def getTagMask(ptrType: PointerType) -> Val {
-		def tagTypes: (IntType, IntType) = getTagTypesForPtr(ptrType);
-		def lowerTagType = tagTypes.0;
-		def upperTagType = tagTypes.1;
-		def intPtrType = Int.getType(false, ptrType.width);
-		if (ptrType.width == 32) {
-			var mask32: u32 = u32.max;
-			if (lowerTagType != null) mask32 = (mask32 >> (lowerTagType.width + 1u8) << (lowerTagType.width + 1u8));
-			if (upperTagType != null) mask32 = (mask32 << upperTagType.width) >> upperTagType.width;
-			mask32 += 1;
-			return intPtrType.box(int.view(mask32));
-		} 
-
-		// 64-bit backend case
-		var mask64: u64 = u64.view(-1L);
-		if (lowerTagType != null) mask64 = (mask64 >> (lowerTagType.width + 1u8) << (lowerTagType.width + 1u8));
-		if (upperTagType != null) mask64 = (mask64 << upperTagType.width) >> upperTagType.width;
-		mask64 += u64.view(1L);
-		return intPtrType.boxL(long.view(mask64));
-	}
 }
 // An address in the runtime, such as a compiler-generated table or specialized routine.
 class CiRuntime_Address extends Addr {
@@ -106,64 +74,91 @@ def B = TypeUtil.BUILTIN_TOKEN.fileName;
 def C = TypeUtil.newTypeParam(Token.new(B, "C", 0, 0), TypeUtil.globalCache);
 def P = TypeUtil.newTypeParam(Token.new(B, "P", 0, 0), TypeUtil.globalCache);
 def R = TypeUtil.newTypeParam(Token.new(B, "R", 0, 0), TypeUtil.globalCache);
+def DESC = TypeUtil.newTypeParamWithConstraint(Token.new(B, "D", 0, 0), TypeUtil.globalCache,
+	true, descriptorTypeConstraint);
+
 // The "CiRuntime" component exposes addresses of (readonly) data structures to the
 // "RiRuntime" code, which implements GC, stack walking, stack traces, etc.
 class CiRuntime_TypeCon extends Member_TypeCon {
-	def ptrType: Type;
+	def ptrType: PointerType;
+	def anyRefType: AnyRefType;
 	def TYPE_PARAMS = Lists.cons3(C, P, R);
-	def SET_TAG_PARAM_LIST = List.new(TypeUtil.newTypeParamWithConstraint(TypeUtil.BUILTIN_TOKEN, TypeUtil.globalCache, 
-		true, tagTypeConstraint(ptrType, _, _)), null);
 	var mixedArrays: bool;
+	var taggedRefs: bool;
+	var descriptors: bool;
+	var threadRegister: bool;
+	var exEntrySize: int = 6;	// size of an extended entry
 
-	new(ptrType, typeCache: TypeCache) super("CiRuntime", Kind.VOID, 0, typeCache) { }
+	new(ptrType, anyRefType, typeCache: TypeCache) super("CiRuntime", Kind.VOID, 0, typeCache) { }
 	
 	def lookupMember(caller: VstFunc, t: Type, name: string) -> LookupResult {
 		var val = CiRuntimeModule.map[name];
 		if (val != null) return LookupResult.Const(ptrType, val);
 		if (Strings.equal(name, "callerIp")) {
 			caller.neverInline = true;
-			return LookupResult.Inst(V3Op.newCallerIp(ptrType), null);
+			return LookupResult.Inst(Opcode.CallerIp(ptrType).op(), null);
 		}
 		if (Strings.equal(name, "callerSp")) {
 			caller.neverInline = true;
-			return LookupResult.Inst(V3Op.newCallerSp(ptrType), null);
+			return LookupResult.Inst(Opcode.CallerSp(ptrType).op(), null);
 		}
-		if (Strings.equal(name, "forgeClosure")) return LookupResult.Inst(V3Op.newForgeClosure(ptrType, C, P, R), TYPE_PARAMS);
-		if (Strings.equal(name, "unpackClosure")) return LookupResult.Inst(V3Op.newUnpackClosure(ptrType, C, P, R), TYPE_PARAMS);
+		if (Strings.equal(name, "getThreadPointer")) return LookupResult.Inst(Opcode.GetThreadPointer(ptrType).op(), null);
+		if (Strings.equal(name, "setThreadPointer")) return LookupResult.Inst(Opcode.SetThreadPointer(ptrType).op(), null);
+		if (Strings.equal(name, "forgeClosure")) return LookupResult.Inst(Opcode.ForgeClosure(ptrType, C, P, R).op(), TYPE_PARAMS);
+		if (Strings.equal(name, "unpackClosure")) return LookupResult.Inst(Opcode.UnpackClosure(ptrType, C, P, R).op(), TYPE_PARAMS);
 		var tp = TypeUtil.ONE_TYPE_PARAM.head;
-		if (Strings.equal(name, "forgeRange")) return LookupResult.Inst(V3Op.newForgeRange(tp, ptrType), TypeUtil.ONE_TYPE_PARAM);
-		if (Strings.equal(name, "returnTo")) return LookupResult.Inst(V3Op.newReturnTo(tp, ptrType), TypeUtil.ONE_TYPE_PARAM);
+		if (Strings.equal(name, "forgeRange")) return LookupResult.Inst(Opcode.ForgeRange(tp, ptrType).op(), TypeUtil.ONE_TYPE_PARAM);
+		if (Strings.equal(name, "returnTo")) return LookupResult.Inst(Opcode.ReturnTo(tp, ptrType).op(), TypeUtil.ONE_TYPE_PARAM);
 		if (Strings.equal(name, "STACK_SIZE")) return LookupResult.Const(Int.TYPE, Int.box(int.!(CLOptions.STACK_SIZE.get())));
 		if (Strings.startsWith(name, "FEATURE_FRAME_POINTER")) return LookupResult.Const(Bool.TYPE, Bool.box(CLOptions.RT_FP.val));
+		if (Strings.startsWith(name, "FEATURE_ALIGN_EX_ENTRIES")) return LookupResult.Const(Bool.TYPE, Bool.box(exEntrySize > 6));
+		if (Strings.startsWith(name, "FEATURE_DESCRIPTORS")) return LookupResult.Const(Bool.TYPE, Bool.box(descriptors));
 		if (Strings.startsWith(name, "FEATURE_TABLE_REL_ADDR")) return LookupResult.Const(Bool.TYPE, Bool.TRUE);
 		if (Strings.startsWith(name, "FEATURE_MIXED_ARRAYS")) return LookupResult.Const(Bool.TYPE, Bool.box(mixedArrays));
+		if (Strings.startsWith(name, "FEATURE_THREAD_REGISTER")) return LookupResult.Const(Bool.TYPE, Bool.box(threadRegister));
+		if (Strings.startsWith(name, "FEATURE_TAGGED_REFS")) return LookupResult.Const(Bool.TYPE, Bool.box(taggedRefs));
 		if (Strings.startsWith(name, "FEATURE_")) return LookupResult.Const(Bool.TYPE, Bool.FALSE);
-		if (Strings.equal(name, "setAuxTag")) return LookupResult.Inst(V3Op.newSetAuxTag(ptrType, SET_TAG_PARAM_LIST.head), SET_TAG_PARAM_LIST);
+		if (Strings.equal(name, "setAuxTag")) return LookupResult.Inst(Opcode.SetAuxTag(ptrType, TypeUtil.INT_TYPE_PARAM.head).op(), TypeUtil.INT_TYPE_PARAM);
 		if (Strings.equal(name, "getAuxTag")) { 
 			def ptrTypeWidth = PointerType.!(ptrType).width;
-			return LookupResult.Inst(V3Op.newGetAuxTag(ptrType, Int.getType(false, ptrTypeWidth)), null); 
+			return LookupResult.Inst(Opcode.GetAuxTag(ptrType, Int.getType(false, ptrTypeWidth)).op(), null); 
 		}
 		if (Strings.equal(name, "AUX_TAG_MASK")) {
 			def ptrPtrType = PointerType.!(ptrType);
-			return LookupResult.Const(Int.getType(false, ptrPtrType.width), CiRuntimeModule.getTagMask(ptrPtrType));
+			def tagger = PointerTagger.new(null, null, ptrPtrType);
+			return LookupResult.Const(Int.getType(false, ptrPtrType.width), tagger.getTagMask());
 		}
 		if (Strings.equal(name, "AUX_TAG_WIDTH")) { 
 			def ptrPtrType = PointerType.!(ptrType);
-			def tagTypesInfo = CiRuntimeModule.getTagTypesForPtr(ptrPtrType); 
-			def lowerTagWidth = if(tagTypesInfo.0 != null, tagTypesInfo.0.width, 0);
-			def upperTagWidth = if(tagTypesInfo.1 != null, tagTypesInfo.1.width, 0);
+			def tagger = PointerTagger.new(null, null, ptrPtrType);
+			def lowerTagWidth = if(tagger.lowerTagType != null, tagger.lowerTagType.width, 0);
+			def upperTagWidth = if(tagger.upperTagType != null, tagger.upperTagType.width, 0);
 			return LookupResult.Const(Int.TYPE, Int.box(int.view(lowerTagWidth + upperTagWidth))); 
 		}
 		if (Strings.equal(name, "setRefTag")) {
-			return LookupResult.Inst(V3Op.newSetRefTag(ptrType, SET_TAG_PARAM_LIST.head), SET_TAG_PARAM_LIST);
+			return LookupResult.Inst(Opcode.SetRefTag(ptrType, TypeUtil.INT_TYPE_PARAM.head).op(), TypeUtil.INT_TYPE_PARAM);
 		}
 		if (Strings.equal(name, "getRefTag")) {
-			return LookupResult.Inst(V3Op.newGetRefTag(ptrType, Int.getType(false, 1)), null); 
+			return LookupResult.Inst(Opcode.GetRefTag(ptrType, Int.getType(false, 1)).op(), null); 
 		}
-		if (Strings.equal(name, "isOop")) return LookupResult.Inst(V3Op.newVstSugar(VstOperator.IsOop, [ptrType], [ptrType], Bool.TYPE), null);
-		
+		if (Strings.equal(name, "isOop")) return LookupResult.Inst(Opcode.VstSugar(VstOperator.IsOop, [ptrType], [ptrType], Bool.TYPE).op(), null);
+		if (Strings.equal(name, "clearAuxTag")) return LookupResult.Inst(Opcode.VstSugar(VstOperator.ClearAuxTag, [ptrType], [ptrType], ptrType).op(), null);
+		if (Strings.equal(name, "setDescriptorExtension")) return LookupResult.Inst(Opcode.SetDescriptorExtension(DESC).op(), List.new(DESC, null));
 		return LookupResult.None;
 	}
+}
+def descriptorTypeConstraint(tv: TypeVarType, t: Type) -> Type {
+	match (t) {
+		x: ClassType => {
+			var info = x.classDecl.descriptorInfo;
+			if (info != null && info.describesTypeRef != null && info.describesTypeRef.binding != null) return t;
+		}
+	}
+	// Leave {tv.error} clear so this message is reported for an inferred type argument.
+	if (tv.error_msg == null) {
+		tv.error_msg = Strings.format1("descriptor type required, got %q", t.render);
+	}
+	return t;
 }
 def tagTypeConstraint(ptrType: Type, tv: TypeVarType, tagType: Type) -> Type {
 	// check tagType is an IntType
@@ -171,16 +166,6 @@ def tagTypeConstraint(ptrType: Type, tv: TypeVarType, tagType: Type) -> Type {
 		if (!tv.error) {
 			tv.error = true;
 			tv.error_msg = Strings.format2("%q.setAuxTag received non-int tag type: %q", ptrType.render, tagType.render);
-		}
-		return null;
-	}
-	// check tagType has correct width
-	def tagTypeWidth = IntType.!(tagType).width;
-	def ptrTypeWidth = PointerType.!(ptrType).width;
-	if (ptrTypeWidth < tagTypeWidth) {
-		if (!tv.error) {
-			tv.error = true;
-			tv.error_msg = Strings.format3("%q.setAuxTag tag type width, %d, larger than pointer width: %d", ptrType.render, tagTypeWidth, ptrTypeWidth);;
 		}
 		return null;
 	}

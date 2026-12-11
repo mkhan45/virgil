@@ -1,0 +1,9 @@
+//@execute  = true
+class D describes A { }
+class A descriptor D { }
+
+def main() -> bool {
+	var d = D.new();
+	var a = A.new(d);
+	return a.descriptor != null;
+}

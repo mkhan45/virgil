@@ -20,7 +20,8 @@ class NormalizerConfig {
 
 	var GetScalar: (Compiler, Program, Type) -> Scalar.set = defaultGetScalar;
 	var GetBitWidth: Type -> byte = defaultGetBitWidth;
-	var MaxScalarWidth: byte = 64;
+	var MaxScalarWidth: byte = 64u8;
+	var RefPatterns: RefPatterns;	// patterns for tagged references, non-null if references can carry tag bits (set by the backend)
 
 	def setSignatureLimits(maxp: int, maxr: int) {
 		if (maxp < MaxParams) MaxParams = maxp;
@@ -31,6 +32,8 @@ def defaultGetScalar(compiler: Compiler, prog: Program, t: Type) -> Scalar.set {
 	match (t) {
 		x: FloatType => return if(x.is64, Scalar.F64, Scalar.F32);
 		x: PrimType => return if(x.width <= 32, Scalar.B32 | Scalar.B64, Scalar.B64);
+		x: FuncType => return Scalar.Func;
+		x: AnyFuncType => return Scalar.Func;
 		_ => return Scalar.Ref;
 	}
 }
@@ -44,6 +47,7 @@ def defaultGetBitWidth(t: Type) -> byte {
 // Normalizes a program based on the results of reachability analysis.
 def TRANSFERRABLE_FLAGS = (IrFlag.M_ABSTRACT | IrFlag.M_INLINE | IrFlag.M_NEVER_INLINE | IrFlag.M_ENUM_INIT | IrFlag.M_NEW | IrFlag.M_EMPTY | IrFlag.M_EQUALS | IrFlag.M_WRAPPER | IrFlag.M_MAPPER | IrFlag.M_UNMAPPER);
 class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer) {
+	def classOrder = Vector<RaClass>.new();
 	def liveClasses = Vector<RaClass>.new();
 	def context = SsaContext.new(ra.compiler, ra.prog);
 	def typeMap = TypeUtil.newTypeMap<TypeNorm>();
@@ -55,6 +59,9 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 	var virtuals: List<RaVirtual>;
 	var ovfAlloc: OverflowFieldAllocator;
 
+	var arrayByteNorm: ArrayNorm;
+	var rangeByteNorm: RangeNorm;
+	var rangeStartType: Type;
 	var vn: VariantNormalizer;
 
 	new() { vn = VariantNormalizer.new(config, this, CLOptions.PRINT_RA.get()); }
@@ -65,10 +72,19 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 		var wrappers = ra.prog.wrappers;
 		if (wrappers != null) wrappers.createMappersUnmappers(ra);
 
-		ra.prog.resetComponentRecords();
-		// layout fields into classes
+		ra.prog.state.resetComponentRecords();
+		// Order and number classes, variants, and components.
+		ra.classes.apply(orderClass);
+		// Compute the representation of arrays.
 		ra.arrays.apply(visitArrayType);
-		ra.classes.apply(visitClassType);
+		// Compute the representation of classes, components, and variants, including field layout.
+		classOrder.apply(visitClassType);
+
+		// Initialize some globally-cached normalizations
+		this.arrayByteNorm = ArrayNorm.!(norm(V3.arrayByteType));
+		this.rangeByteNorm = RangeNorm.!(norm(V3.rangeByteType));
+		this.rangeStartType = if(config.NormalizeRange, V3Range.START_TYPE, config.RangeStartType);
+
 		if (ra.compiler.PartialSpecialization) {
 			// if partial specialization is enabled, do specialization analysis
 			(specializer = Specializer.new(ra, this)).specialize();
@@ -105,18 +121,49 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 		normQueue.drain();  // may run wrapper/mapper normalization updates
 		if (ovfAlloc != null) allocOverflowFieldRecord();
 	}
-	def visitClassType(rc: RaClass) {
-		if (rc.minClassId < 0) {
-			var ic = rc;
-			while (ic.parent != null) ic = ic.parent; // start at root
-
-			if (V3.isVariant(ic.oldType)) {
-				norm(ic.oldType);
-				numberVariant(ic);
-			} else {
-				layoutClass(ic);
-			}
+	def orderClass(rc: RaClass) {
+		if (rc.minClassId >= 0) return;
+		rc = rc.root();
+		numberClass(rc, 0);
+		// XXX: avoid source tag tables if a small number of holes allows rep tags to match.
+		if (V3.isVariant(rc.oldType)) makeSourceTagTable(rc);
+	}
+	def numberClass(rc: RaClass, depth: int) {
+		rc.minClassId = liveClasses.length;
+		classOrder.put(rc);
+		var isLive = live(rc.raFacts) && !V3.isComponent(rc.oldType);
+		if (CLOptions.PRINT_RA.val) {
+			if (depth == 0) Terminal.put1("classes[%d] = ", rc.minClassId);
+			else { for (i < depth) Terminal.put("  "); Terminal.put1("[%d] = ", rc.minClassId); }
+			Terminal.put1("%q ", rc.oldType.render);
+			if (isLive) Terminal.put("[live]");
+			Terminal.ln();
 		}
+		if (isLive) liveClasses.put(rc);
+		for (l = rc.children; l != null; l = l.tail) numberClass(l.head, depth + 1);
+		rc.maxClassId = liveClasses.length;
+	}
+	def makeSourceTagTable(rc: RaClass) {
+		// Build a source tag table if the representation tag doesn't map 1-1 to source tags.
+		for (i = rc.minClassId; i < rc.maxClassId; i++) {
+			var child = liveClasses[i];
+			var tagValue = V3.getVariantTag(child.oldType);
+			if (tagValue != i - rc.minClassId) return buildSourceTagTable(rc);
+		}
+	}
+	def buildSourceTagTable(rc: RaClass) {
+		var size = rc.maxClassId - rc.minClassId;
+		var arrayType = V3Array.newType(V3.getVariantTagType(rc.oldType));
+		var record = ra.prog.newRecord(arrayType, size);
+		ra.analyzeRecord(record); // XXX: nominally, reachability is done, but mark array type as live.
+		for (i < size) {
+			var inst = liveClasses[rc.minClassId + i];
+			record.values[i] = Int.box(V3.getVariantTag(inst.oldType));
+		}
+		rc.sourceTagTable = record;
+	}
+	def visitClassType(rc: RaClass) {
+		if (!rc.isUnboxed()) makeNormFields(rc);
 		var tn = norm(rc.oldType);
 		if (V3.isComponent(rc.oldType)) {
 			var comp = V3.componentDecl(rc.oldType), newRecord: Record;
@@ -128,11 +175,14 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 				complexRecordMap[oldRecord] = NO_VALUES;
 				normQueue.add(normClassRecord, (rc, oldRecord, newRecord)); // XXX: inline normClassRecord
 			}
-			ra.prog.setComponentRecord(comp, newRecord);
+			ra.prog.state.setComponentRecord(comp, newRecord);
 		} else if (!rc.isUnboxed()) {
 			// create and map new records to be normalized
 			for (l = rc.instances; l != null; l = l.tail) {
-				var oldRecord = l.head, newRecord = ra.prog.newRecord(tn.newType, rc.liveFields.length);
+				var oldRecord = l.head;
+				var newRecord = if(oldRecord.isDefault(),
+					ra.prog.newDefaultRecord(tn.newType, rc.liveFields.length),
+					ra.prog.newRecord(tn.newType, rc.liveFields.length));
 				recordMap[oldRecord] = newRecord;
 				normQueue.add(normClassRecord, (rc, oldRecord, newRecord)); // XXX: inline normClassRecord
 			}
@@ -247,8 +297,8 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 				var pt = limit(Function.getParamType(t), config.MaxParams);
 				var rt = limit(Function.getReturnType(t), config.MaxReturnValues);
 				var ft = Function.FUNCREF.create(Lists.cons2(pt.0, rt.0));
-				var ta = [ft, Oop.TYPE];
-				tn = FuncNorm.new(t, Tuple.newType(Lists.cons2(ft, Oop.TYPE)), pt.1, rt.1, ta);
+				var ta = [ft, MachModule.getAnyRefType()];
+				tn = FuncNorm.new(t, Tuple.newType(Lists.cons2(ft, MachModule.getAnyRefType())), pt.1, rt.1, ta);
 			}
 			FUNCREF => {
 				var pt = limit(Function.getParamType(t), config.MaxParams);
@@ -273,12 +323,15 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 			ENUM => {
 				tn = TypeNorm.new(t, V3.getVariantTagType(t), null);
 			}
+			ENUM_SET => {
+				tn = TypeNorm.new(t, EnumSetType.!(t).repType, null);
+			}
 			REF => {
 				var sub = [
 					V3.arrayByteType,
-					if(config.NormalizeRange, V3Range.START_TYPE, Int.TYPE)
+					if(config.NormalizeRange, V3Range.START_TYPE, config.RangeStartType)
 				];
-				tn = TypeNorm.new(t, Tuple.newType(Lists.cons2(V3.arrayByteType, Int.TYPE)), sub);
+				tn = TypeNorm.new(t, Tuple.newType(Lists.cons2(V3.arrayByteType, sub[1])), sub);
 			}
 			_ => {
 				tn = TypeNorm.new(t, t, null);
@@ -295,71 +348,43 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 		var t = Tuple.fromTypeArray(Arrays.range(tn.sub, 0, len));
 		return (t, Arrays.range(tn.sub, len, tn.sub.length));
 	}
-	// number a class and lay out its fields, recursively visiting children
-	def layoutClass(rc: RaClass) {
-//		XXX.put1("layoutClass %q\n", rc.oldType.render);
-		rc.minClassId = liveClasses.length;
-		if (live(rc.raFacts) && !V3.isComponent(rc.oldType)) {
-			liveClasses.put(rc);
-		}
-		makeNormFields(rc);
-		for (l = rc.children; l != null; l = l.tail) layoutClass(l.head);
-		rc.maxClassId = liveClasses.length;
-	}
-	// number a variant and children consistent with tagging order
-	def numberVariant(rc: RaClass) {
-		rc.minClassId = liveClasses.length;
-		if (rc.children == null) {
-			liveClasses.put(rc); // special case of a data type
-		} else {
-			for (l = rc.children; l != null; l = l.tail) {
-				var c = l.head;
-				var index = rc.minClassId + V3.getVariantTag(c.oldType);
-				c.minClassId = index;
-				c.maxClassId = index + 1;
-				liveClasses.grow(index + 1);
-				if (liveClasses.length < c.maxClassId) liveClasses.length = index + 1;
-				liveClasses[index] = c;
-			}
-		}
-		rc.maxClassId = liveClasses.length;
-	}
 	def mapSimple(t: Type) -> TypeNorm {
 		return typeMap[t] = TypeNorm.new(t, t, null);
 	}
-	// layout fields for classes and components
+	// Lay out fields for classes, variants and components.
 	def makeNormFields(rc: RaClass) {
 		if (rc.liveFields != null) return;
 		var fields = Vector<IrSpec>.new().grow(rc.fields.length);  // gather fields into vector
 		var receiver_array: Array<Type>;
 		if (rc.parent != null) fields.putr(rc.parent.liveFields);
 		for (rf in rc.fields) {
-			if (rf == null) continue;
-			if (rc.inheritedField(rf)) continue;
-			if (rf.isConst()) continue;
+			if (rf == null) continue;					// hole in the fields array
+			if (rc.inheritedField(rf)) continue;				// already added from parent
+			if (rf.isConst() && !rf.raFacts.RF_RETAIN) continue; 		// remove constant field if not retained
 			var tn = rf.typeNorm;
 			if (tn == null && rf.fieldType != null) rf.typeNorm = tn = norm(rf.fieldType);
-			if (!rf.raFacts.RF_READ) continue;
+			if (!rf.raFacts.RF_READ && !rf.raFacts.RF_RETAIN) continue; 	// remove unread field if not retained
 			if (receiver_array == null) receiver_array = [rc.oldType];
-			// add normalized field(s)
-			var startIndex = fields.length, flags: IrFlag.set, facts: Fact.set;
 
-			if (tn != null && tn.size > 1) {
-				flags |= IrFlag.F_NORM;
-			}
-			if (rf.orig.flags.F_POINTED_AT) {
+			// Compute new IR flags for the field(s).
+			var flags: IrFlag.set, facts: Fact.set;
+			if (tn != null && tn.size > 1) flags |= IrFlag.F_NORM;		// part of a normalized field
+			if (rf.orig.flags.F_DESCRIPTOR) flags |= IrFlag.F_DESCRIPTOR;	// is a descriptor field
+			if (rf.orig.flags.F_POINTED_AT) {				// program unsafely points at field
 				flags |= IrFlag.F_POINTED_AT;
-			} else if (!rf.raFacts.RF_WRITTEN) {
+			} else if (!rf.raFacts.RF_WRITTEN) {				// not written, mark as constant and foldable
 				flags |= IrFlag.F_VALUE;
 				facts |= Fact.O_FOLDABLE;
 			}
 
+			// Add field(s).
+			var startIndex = fields.length;
 			if (rf.fieldType == null) {
-				// add single monomorphic field to the vector
+				// single monomorphic field
 				rf.orig.setFlag(flags).setFact(facts);
 				fields.put(IrSpec.new(rc.oldType, receiver_array, rf.orig));
 			} else {
-				// add normalized field(s) to the vector
+				// zero or more normalized field(s)
 				for (i < tn.size) {
 					var ft = if(tn.sub == null, tn.newType, tn.sub[i]);
 					var nf = IrField.new(rc.oldType, ft);
@@ -372,16 +397,16 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 		}
 		rc.liveFields = fields.extract();
 	}
-	// Compute the normalization of the original field types of a class.
-	def makeOrigFieldTypes(rc: RaClass) {
-		if (rc.origFieldTypes != null) return;
+	// Compute the positions of each original field's scalars among the inputs of an allocation.
+	def makeOrigIndices(rc: RaClass) {
+		if (rc.origIndicesDone) return;
+		rc.origIndicesDone = true;
 		var flat = NormFlattener.new(context, norm);
 		for (i < rc.fields.length) {
 			var indices = flat.addField(rc, i);
 			var rf = rc.fields[i];
 			if (rf != null) rf.origIndices = indices;
 		}
-		rc.origFieldTypes = flat.result.extract();
 	}
 	// normalize an old record of a class into a new record of a class
 	def normClassRecord(rc: RaClass, oldRecord: Record, newRecord: Record) {
@@ -396,23 +421,31 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 		var rc = ra.getClass(oldRecord.rtype);
 		if (rc.variantNorm == null) {
 			// Variant is boxed, just normalize it as a record.
-			var newRecord = ra.prog.newRecord(vn.newType, rc.liveFields.length);
-			normalizeFields(rc.fields, oldRecord.values, newRecord.values);
+			var newRecord = if(oldRecord.isDefault(),
+				ra.prog.newDefaultRecord(vn.newType, rc.liveFields.length),
+				ra.prog.newRecord(vn.newType, rc.liveFields.length));
 			recordMap[oldRecord] = newRecord;
+			normalizeFields(rc.fields, oldRecord.values, newRecord.values);
 			result[0] = newRecord;
-		} else if (vn.isEnum()) {
+		} else if (rc.raFacts.RC_ENUM) {
 			// Variant is represented by a simple enum.
-			result[0] = Int.box(rc.variantNorm.tagValue);
+			result[0] = Int.box(rc.tagValue());
 		} else {
 			// Variant is unboxed. First normalize fields and then pack them into scalars with a tag.
 			vn = rc.variantNorm;
 			var values = Array<Val>.new(rc.liveFields.length);
 			normalizeFields(rc.fields, oldRecord.values, values);
-			
+
+			if (vn.fixedBits != null) {
+				// tagged reference scalars start with their fixed bits, e.g. the non-reference marker
+				for (k < result.length) {
+					if (vn.fixedBits[k] != 0 && AnyRefType.?(vn.at(k))) result[k] = boxL(config.MaxScalarWidth, long.view(vn.fixedBits[k]));
+				}
+			}
 			if (vn.hasExplicitTag()) {
-				var val = Int.box(vn.tagValue);
+				var val = Int.box(rc.tagValue());
 				var tagIdx = vn.tag.indexes[0];
-				result[tagIdx] = packScalar(vn.tag.tn.at(0), vn.at(tagIdx), null, val, if(vn.tag.intervals != null, vn.tag.intervals[0]));
+				result[tagIdx] = packScalar(vn.tag.tn.at(0), vn.at(tagIdx), result[tagIdx], val, if(vn.tag.intervals != null, vn.tag.intervals[0]));
 			}
 
 			for (i < vn.fields.length) {
@@ -429,29 +462,56 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 		return complexRecordMap[oldRecord] = result;
 	}
 	def packScalar(field_type: Type, scalar_type: Type, scalar: Val, val: Val, interval: Interval) -> Val {
+		if (field_type == scalar_type) return val; // special case of 1-1 mapping
 		match (scalar_type) {
-			// TODO: masking of negative integer values
 			it: IntType => {
 				match (val) {
 					x: Float64Val => val = boxL(it.width, long.view(x.bits) << interval.start);
 					x: Float32Val => val = boxL(it.width, long.view(x.bits) << interval.start);
-					x: Box<int> => {
+					x: Box<int>,
+					x: Box<long> => {
 						var width = 0;
 						match (field_type) {
 							x: PrimType => width = x.width;
-							_ => context.fail1("Received unknown field type with value Box<int>: %q", field_type.render);
+							_ => context.fail1("Received unknown field type with value Box<IntType>: %q", field_type.render);
 
 						}
-						def ut: IntType = Int.getType(false, width);
-						def masked: u32 = ut.viewu(u32.view(x.val));
-						val = boxL(it.width, long.view(masked) << interval.start);
+						var bits: long;
+						match (val) {
+							x: Box<int> => bits = x.val;
+							x: Box<long> => bits = x.val;
+							_ => context.fail("Unexpected val type when packing scalar\n");
+						}
+						// A field packed into an interval holds only its own bits; otherwise the scalar holds its view
+						if (interval.size() > 0) bits = Int.getType(false, width).viewl(bits);
+						val = boxL(it.width, bits << interval.start);
 					}
-					x: Box<long> => val = boxL(it.width, x.val << interval.start);
 					x: Box<bool> => val = boxL(it.width, if(x.val, 1L << interval.start));
 				}
 				if (scalar != null) match (it.rank) {
 					SUBI32, SUBU32, I32, U32 => val = Int.box(Int.unbox(scalar) | Int.unbox(val));
 					SUBI64, SUBU64, I64, U64 => val = Long.box(Long.unboxSU(scalar, false) | Long.unboxSU(val, false));
+				}
+			}
+			at: AnyRefType => {
+				// A tagged reference scalar holds either a reference (possibly with tag bits) or a non-reference.
+				match (val) {
+					null => return scalar;
+					x: Record => {
+						if (scalar == null) return x;
+						if (Record.?(scalar) || TaggedRecord.?(scalar)) context.fail1("cannot pack two references into scalar %q", scalar_type.render);
+						return TaggedRecord.new(x, Long.unboxSU(scalar, false));
+					}
+					_ => {
+						var it = Int.getType(false, config.MaxScalarWidth);
+						var bits = Long.unboxSU(packScalar(field_type, it, null, val, interval), false);
+						match (scalar) {
+							null => return boxL(it.width, bits);
+							x: Record => return TaggedRecord.new(x, bits);
+							x: TaggedRecord => return TaggedRecord.new(x.record, x.tag | bits);
+							_ => return boxL(it.width, Long.unboxSU(scalar, false) | bits);
+						}
+					}
 				}
 			}
 			_ => if (scalar != null) {
@@ -517,7 +577,7 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 		var values = Array<Val>.new(tn.size);
 		normValIntoArray(v, tn, values, 0);
 		if (tn.size == 1) return values[0];
-		return BoxVal.new(null, values);
+		return BoxVal.new(values);
 	}
 	def layoutVtable(rc: RaClass) {
 		var vtable = Vector<IrMethod>.new();
@@ -580,6 +640,9 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 		}
 		if (mtable.table.length > 0) {
 			for (l = rc.subtypes; l != null; l = l.tail) { // fill out mtable
+				// Skip non-leaf variant range nodes (e.g. "case _" and intermediate subtype
+				// variants). Only the actual leaf at each DFS tag slot fills the mtable.
+				if (liveClasses[l.head.minClassId] != l.head) void(1/0);
 				var impl = resolveMethodImpl(l.head, rm);
 				var index = l.head.minClassId - mtable.rootId;
 				mtable.table[index] = impl.norm;
@@ -596,7 +659,7 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 		}
 		setMtable(rc, rv); // set mtable for all child virtual methods
 	}
-	def setMtable(rc: RaClass, rv: RaVirtual) {
+	def setMtable(rc: RaClass, rv: RaVirtual) { // XXX: use rc.visitChildrenPreOrder
 		var rm = rc.findRaMethod(rv.raMethod);
 		if (rm != null && rm.virtual != null) rm.virtual.mtable = rv.mtable;
 		for (l = rc.children; l != null; l = l.tail) {
@@ -621,8 +684,7 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 				if (VariantNorm.?(tn)) {
 					// potentially flattened data type
 					// find the correct variant norm
-					var vn = VariantNorm.!(tn);
-					if (vn.oldType != x.rtype) vn = vn.getChildVariantNorm(x.rtype);
+					var vn = VariantNorm.!(norm(x.rtype));
 					var result = normVariantRecord(vn, x);
 					for (i < result.length) array[index + i] = result[i];
 				} else {
@@ -753,6 +815,11 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 		if (rc.raFacts.RC_LIVE) ic.flags |= IrFlag.C_HEAP;
 		if (rc.raFacts.RC_ALLOC) ic.flags |= IrFlag.C_ALLOCATED;
 		if (rc.raFacts.RC_ENUM) ic.flags |= IrFlag.C_ENUM;
+		// Only hierarchies with a branded descriptor use descriptor headers; elsewhere a
+		// descriptor is an ordinary field. C_HAS_DESCRIPTOR reserves offset 0 for that field,
+		// so it must agree with {ReachabilityAnalyzer.useDescriptorHeader}.
+		if (ra.usesDescriptorHeader(rc)) ic.flags |= IrFlag.C_HAS_DESCRIPTOR;
+		if (ra.usesDescriptorSlots(rc)) ic.flags |= IrFlag.C_IS_DESCRIPTOR;
 		newIr.setIrClass(rc.newIrType, ic);
 		var i = 0;
 		for (f in ic.fields) {
@@ -761,28 +828,15 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 		}
 	}
 	def normCode(rm: RaMethod) {
+		// TODO: equality methods are generated before unboxing decisions are made.
+		var emptyBody = rm.orig.flags.M_EQUALS && ra.getClass(rm.receiver).isUnboxed();
 		context.spec = rm.spec;
 		context.enterMethod(rm.orig);
-		if (rm.orig.ssa == null && rm.orig.flags.M_EQUALS) {
-			// generate SSA for variant equals method
-			var ctype = rm.orig.receiver;
-			var receiver = ra.oldIr.getIrClass(ctype);
-			var root = ra.oldIr.getIrClass(V3.getRootType(ctype));
-			var rc = ra.getClass(rm.receiver);
-			if (rc.isUnboxed()) { // TODO: disable generation of compare method bodies
-				// flattened data types will have inlined compare
-				rm.orig.ssa = SsaGraph.new([SsaParam.new(0, receiver.ctype), SsaParam.new(1, root.ctype)], Bool.TYPE);
-				rm.orig.ssa.startBlock.append(SsaReturn.new([rm.orig.ssa.falseConst()]));
-			} else {
-				rm.orig.ssa = VariantComparatorGen.new(context, root, receiver, rm.orig).generate();
-			}
-			context.graph = rm.orig.ssa;
-		}
 		if (specializer != null && rm.spec != null) {
 			// use specializer to generate appropriate code for method
-			if (specializer.normCode(context, rm)) return;
+			if (specializer.normCode(context, rm, emptyBody)) return;
 		}
-		SsaRaNormalizer.new(context, this).build(rm.norm);
+		SsaRaNormalizer.new(context, this).build(rm.norm, emptyBody);
 		newIr.methods.put(rm.norm);
 	}
 	def allocOverflowFields(fnorm: FuncNorm) -> FuncNorm {
@@ -804,7 +858,7 @@ class ReachabilityNormalizer(config: NormalizerConfig, ra: ReachabilityAnalyzer)
 	}
 	def allocOverflowFieldRecord() {
 		var r = context.prog.newRecord(ovfAlloc.receiver, ovfAlloc.fields.length);
-		context.prog.setComponentRecord(ovfAlloc.decl, r);
+		context.prog.state.setComponentRecord(ovfAlloc.decl, r);
 		var ic = IrClass.new(ovfAlloc.receiver, null, null, ovfAlloc.fields.extract(), []);
 		newIr.setIrClass(ovfAlloc.receiver, ic);
 	}
@@ -823,7 +877,7 @@ class OverflowFieldAllocator(decl: VstComponent, receiver: Type, anyref: bool) {
 	def next(t: Type) -> IrSpec {
 		if (anyref) {
 			match (t.typeCon.kind) {
-				CLASS, ARRAY, CLOSURE => t = Oop.TYPE;
+				CLASS, ARRAY, CLOSURE => t = MachModule.getAnyRefType();
 				FUNCREF => t = AnyFunction.TYPE;
 				_ => ;
 			}

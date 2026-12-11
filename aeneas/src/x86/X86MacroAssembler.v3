@@ -25,46 +25,6 @@ def gen_i64_divmod_stub(mach: MachProgram, addr: Addr, w: MachDataWriter, codeSt
 	asm.wdiv_full(op, null, true);
 	asm.ret();
 }
-def gen_f2i_fixup_stub(mach: MachProgram, addr: Addr, w: MachDataWriter, codeStartOffset: int) {
-	var asm = X86MacroAssembler.new(mach, w, codeStartOffset);
-	asm.f2i_fixup();
-	asm.ret();
-}
-def gen_d2i_fixup_stub(mach: MachProgram, addr: Addr, w: MachDataWriter, codeStartOffset: int) {
-	var asm = X86MacroAssembler.new(mach, w, codeStartOffset);
-	asm.d2i_fixup();
-	asm.ret();
-}
-def gen_d2l_fixup_stub(mach: MachProgram, addr: Addr, w: MachDataWriter, codeStartOffset: int) {
-	var asm = X86MacroAssembler.new(mach, w, codeStartOffset);
-	asm.d2l_fixup();
-	asm.ret();
-}
-def gen_ui2f_fixup_stub(mach: MachProgram, addr: Addr, w: MachDataWriter, codeStartOffset: int) {
-	var asm = X86MacroAssembler.new(mach, w, codeStartOffset);
-	asm.ui2f_fixup();
-	asm.ret();
-}
-def gen_ui2d_fixup_stub(mach: MachProgram, addr: Addr, w: MachDataWriter, codeStartOffset: int) {
-	var asm = X86MacroAssembler.new(mach, w, codeStartOffset);
-	asm.ui2d_fixup();
-	asm.ret();
-}
-def gen_f2ui_fixup_stub(mach: MachProgram, addr: Addr, w: MachDataWriter, codeStartOffset: int) {
-	var asm = X86MacroAssembler.new(mach, w, codeStartOffset);
-	asm.f2ui_fixup();
-	asm.ret();
-}
-def gen_d2ui_fixup_stub(mach: MachProgram, addr: Addr, w: MachDataWriter, codeStartOffset: int) {
-	var asm = X86MacroAssembler.new(mach, w, codeStartOffset);
-	asm.d2ui_fixup();
-	asm.ret();
-}
-def gen_d2ul_fixup_stub(mach: MachProgram, addr: Addr, w: MachDataWriter, codeStartOffset: int) {
-	var asm = X86MacroAssembler.new(mach, w, codeStartOffset);
-	asm.d2ul_fixup();
-	asm.ret();
-}
 def gen_d2ul_stub(mach: MachProgram, addr: Addr, w: MachDataWriter, codeStartOffset: int) {
 	var asm = X86MacroAssembler.new(mach, w, codeStartOffset);
 	asm.d2ul();
@@ -106,6 +66,7 @@ class X86MacroAssembler extends X86Assembler {
 		if (scratch != null) {
 			movd_r_rm(scratch, s);
 			movd_rm_r(d, scratch);
+			return;
 		}
 		movd_s_rm(sse_scratch, s);
 		movd_rm_s(d, sse_scratch);
@@ -507,13 +468,12 @@ class X86MacroAssembler extends X86Assembler {
 	def cvt_f2ui(dest: X86Reg, a: SSERm) {
 		var sse_scratch = Regs.SSE_SCRATCH;
 		var save = esp.plusSSE(0x0);
+		// {a} may be a spill slot addressed off {esp}; read it before moving esp.
+		if (SSEAddr.?(a)) movss_s_sm(sse_scratch, a);
+		else sse_scratch = SSEReg.!(a);
 		sub.rm_i(esp, 0x8);
-		if (SSEAddr.?(a)) {
-			fld_d(SSEAddr.!(a));
-		} else {
-			movss_sm_s(save, SSEReg.!(a));
-			fld_d(save);
-		}
+		movss_sm_s(save, sse_scratch);
+		fld_d(save);
 		fisttp_q(save);
 		movd_r_rm(dest, save.toX86Addr());
 		add.rm_i(esp, 0x8);
@@ -522,380 +482,55 @@ class X86MacroAssembler extends X86Assembler {
 	def cvt_d2ui(dest: X86Reg, a: SSERm) {
 		var sse_scratch = Regs.SSE_SCRATCH;
 		var save = esp.plusSSE(0x0);
+		// {a} may be a spill slot addressed off {esp}; read it before moving esp.
+		if (SSEAddr.?(a)) movsd_s_sm(sse_scratch, a);
+		else sse_scratch = SSEReg.!(a);
 		sub.rm_i(esp, 0x8);
-		if (SSEAddr.?(a)) {
-			fld_q(SSEAddr.!(a));
-		} else {
-			movsd_sm_s(save, SSEReg.!(a));
-			fld_q(save);
-		}
+		movsd_sm_s(save, sse_scratch);
+		fld_q(save);
 		fisttp_q(save);
 		movd_r_rm(dest, save.toX86Addr());
 		add.rm_i(esp, 0x8);
 	}
-	// macro to truncate a single-precision float to an unsigned integer
-	def uint_truncf(dest: X86Reg, a: SSERm) {
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var save = esp.plusSSE(0x0);
-		sub.rm_i(esp, 0x4);
-		if (SSEReg.?(a)) {
-			movss_sm_s(save, SSEReg.!(a));
-		} else {
-			movss_s_sm(sse_scratch, a);
-			movss_sm_s(save, sse_scratch);
-		}
-		var name = "f2ui_fixup";
-		var addr = mach.stubMap[name].0;
-		if (addr == null) {
-			addr = Address.new(mach.codeRegion, name);
-			mach.stubMap[name] = (addr, gen_f2ui_fixup_stub(mach, _, _, codeStartOffset));
-		}
-		call_addr(addr);
-		pop(dest);
-	}
-	// macro to truncate a double-precision float to an unsigned integer
-	def uint_truncd(dest: X86Reg, a: SSERm) {
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var save = esp.plusSSE(0x0);
-		sub.rm_i(esp, 0x8);
-		if (SSEReg.?(a)) {
-			movsd_sm_s(save, SSEReg.!(a));
-		} else {
-			movsd_s_sm(sse_scratch, a);
-			movsd_sm_s(save, sse_scratch);
-		}
-		var name = "d2ui_fixup";
-		var addr = mach.stubMap[name].0;
-		if (addr == null) {
-			addr = Address.new(mach.codeRegion, name);
-			mach.stubMap[name] = (addr, gen_d2ui_fixup_stub(mach, _, _, codeStartOffset));
-		}
-		call_addr(addr);
-		pop(dest);
-		add.rm_i(esp, 0x4);
-	}
-	/** stub that converts a single-precision float to an unsigned int with
-	 *  virgil truncation semantics
-	 *  @input: 32-bit floating point value on stack
-	 *  @output: 32-bit unsigned integer on stack
-	 */
-	def f2ui_fixup() {
-		var scratch = Regs.SCRATCH;
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var inout = esp.plus(4 * 0x4); // return address + 3 saves
-		var xmm0_save = esp.plusSSE(2 * 0x4);
-		var save = esp.plusSSE(0x0);
-		var L1 = Label.new(), L2 = Label.new(), done = Label.new();
-		sub.rm_i(esp, 0xc);
-		movss_sm_s(xmm0_save, xmm0);
-		movss_s_sm(xmm0, inout.toSSEAddr());
-		xorps(sse_scratch, sse_scratch);
-		ucomiss(sse_scratch, xmm0); // if (f <= 0) return 0;
-		jmpl_near(X86Conds.NC, L1);
-		movd_rm_i(scratch, 0x4f800000);
-		movd_s_rm(sse_scratch, scratch);
-		ucomiss(xmm0, sse_scratch); // if (f >= 4294967296) return MAX_U32_INT;
-		jmpl_near(X86Conds.C, L2);
-		movd_rm_i(inout, 0xffffffff);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L2); // else return (unsigned int)f;
-		movss_sm_s(save, xmm0);
-		fld_d(save);
-		fisttp_q(save);
-		movd_r_rm(scratch, save.toX86Addr());
-		movd_rm_r(inout, scratch);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L1);
-		movd_rm_i(inout, 0x0);
-		bind(done);
-		movss_s_sm(xmm0, xmm0_save);
-		add.rm_i(esp, 0xc);
-	}
-	/** stub that converts a double-precision float to an unsigned int with
-	 *  virgil truncation semantics
-	 *  @input: 64-bit floating point value on stack
-	 *  @output: 32-bit unsigned integer on stack
-	 */
-	def d2ui_fixup() {
-		var scratch = Regs.SCRATCH;
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var inout = esp.plus(5 * 0x4); // return address + 4 saves
-		var xmm0_save = esp.plusSSE(2 * 0x4);
-		var save = esp.plusSSE(0x0);
-		var L1 = Label.new(), L2 = Label.new(), done = Label.new();
-		sub.rm_i(esp, 4 * 0x4);
-		movsd_sm_s(xmm0_save, xmm0);
-		movsd_s_sm(xmm0, inout.toSSEAddr());
-		xorpd(sse_scratch, sse_scratch);
-		ucomisd(sse_scratch, xmm0);
-		jmpl_near(X86Conds.NC, L1); // if (d <= 0) return 0;
-		movd_rm_i(esp.plus(0x0), 0x00000000);
-		movd_rm_i(esp.plus(0x4), 0x41f00000);
-		ucomisd(xmm0, esp.plusSSE(0x0)); // if (d >= 4294967296) return MAX_U32_INT;
-		jmpl_near(X86Conds.C, L2);
-		movd_rm_i(inout, 0xffffffff);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L1);
-		movd_rm_i(inout, 0x0);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L2); // else return (unsigned int)d;
-		movsd_sm_s(save, xmm0);
-		fld_q(save);
-		fisttp_q(save);
-		movd_r_rm(scratch, save.toX86Addr());
-		movd_rm_r(inout, scratch);
-		bind(done);
-		movsd_s_sm(xmm0, xmm0_save);
-		add.rm_i(esp, 4 * 0x4);
-	}
-	// a macro to convert an unsigned integer to a single-precision float
-	def cvt_ui2f(dest: SSEReg, a: X86Rm) {
-		var sse_scratch = Regs.SSE_SCRATCH;
-		push(a);
-		var name = "ui2f_fixup";
-		var addr = mach.stubMap[name].0;
-		if (addr == null) {
-			addr = Address.new(mach.codeRegion, name);
-			mach.stubMap[name] = (addr, gen_ui2f_fixup_stub(mach, _, _, codeStartOffset));
-		}
-		call_addr(addr);
-		add.rm_i(esp, 0x4);
-		movss_s_sm(dest, sse_scratch); // XXX: return value in sse_scratch
-	}
-	// a macro to convert an unsigned integer to a double-precision float
-	def cvt_ui2d(dest: SSEReg, a: X86Rm) {
-		var sse_scratch = Regs.SSE_SCRATCH;
-		push(a);
-		var name = "ui2d_fixup";
-		var addr = mach.stubMap[name].0;
-		if (addr == null) {
-			addr = Address.new(mach.codeRegion, name);
-			mach.stubMap[name] = (addr, gen_ui2d_fixup_stub(mach, _, _, codeStartOffset));
-		}
-		call_addr(addr);
-		add.rm_i(esp, 0x4);
-		movsd_s_sm(dest, sse_scratch); // XXX: return value in sse_scratch
-	}
-	/** stub that converts an unsigned integer to a single-precision float
-	 *  @input: 32-bit unsigned integer on stack
-	 *  @output: 32-bit floating point value in SSE_SCRATCH
-	 */
-	def ui2f_fixup() {
-		var scratch = Regs.SCRATCH;
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var save = esp.plus(2 * 0x4); // return address + 1 save
-		var done = Label.new();
-		push(eax);
-		movd_r_rm(scratch, save);
-		cvtsi2ss(sse_scratch, scratch);
-		test_rm_r(scratch, scratch);
-		jmpl_near(X86Conds.GE, done);
-		movd_r_rm(eax, scratch);
-		shr_i(scratch, 0x1);
-		and.rm_i(eax, 0x1);
-		or.r_rm(eax, scratch);
-		cvtsi2ss(sse_scratch, eax);
-		addss(sse_scratch, sse_scratch); // XXX: return value in sse_scratch
-		bind(done);
-		pop(eax);
-	}
-	/** stub that converts an unsigned integer to a double-precision float
-	 *  @input: 32-bit unsigned integer on stack
-	 *  @output: 32-bit floating point value in SSE_SCRATCH
-	 */
-	def ui2d_fixup() {
-		var scratch = Regs.SCRATCH;
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var save = esp.plus(0x4);
-		xorpd(sse_scratch, sse_scratch);
-		movd_r_rm(scratch, save);
-		add.rm_i(scratch, 0x80000000);
-		cvtsi2sd(sse_scratch, scratch);
-		push_i(0x41e00000);
-		push_i(0x00000000);
-		addsd(sse_scratch, esp.plusSSE(0x0)); // XXX: return value in sse_scratch
-		add.rm_i(esp, 0x8);
-	}
-	// a macro to convert an integer to a single-precision float
-	def int_truncf(a: X86Reg, b: SSERm) {
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var save = esp.plus(0x0);
-		var label = Label.new();
-		cvttss2si(a, b);
-		cmp.rm_i(a, 0x80000000); // XXX: float sign flip
-		jmpl_near(X86Conds.NZ, label);
-		sub.rm_i(esp, 0x4);
-		if (SSEReg.?(b)) {
-			movd_rm_s(save, SSEReg.!(b));
-		} else {
-			movss_s_sm(sse_scratch, b);
-			movd_rm_s(save, sse_scratch);
-		}
-		var name = "f2i_fixup";
-		var addr = mach.stubMap[name].0;
-		if (addr == null) {
-			addr = Address.new(mach.codeRegion, name);
-			mach.stubMap[name] = (addr, gen_f2i_fixup_stub(mach, _, _, codeStartOffset));
-		}
-		call_addr(addr);
-		pop(a);
-		bind(label);
-	}
-	// a macro to convert an integer to a double-precision float
-	def int_truncd(a: X86Reg, b: SSERm) {
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var save = esp.plusSSE(0x0);
-		var label = Label.new();
-		cvttsd2si(a, b);
-		cmp.rm_i(a, 0x80000000); // XXX: float sign flip
-		jmpl_near(X86Conds.NZ, label);
-		sub.rm_i(esp, 2 * 0x4);
-		if (SSEReg.?(b)) {
-			movsd_sm_s(save, SSEReg.!(b));
-		} else {
-			movsd_s_sm(sse_scratch, b);
-			movsd_sm_s(save, sse_scratch);
-		}
-		var name = "d2i_fixup";
-		var addr = mach.stubMap[name].0;
-		if (addr == null) {
-			addr = Address.new(mach.codeRegion, name);
-			mach.stubMap[name] = (addr, gen_d2i_fixup_stub(mach, _, _, codeStartOffset));
-		}
-		call_addr(addr);
-		pop(a);
-		add.rm_i(esp, 0x4);
-		bind(label);
-	}
-	/** stub that converts a single-precision float to an int with virgil
-	 *  truncation semantics
-	 *  @input: 32-bit floating point value on stack
-	 *  @output: 32-bit integer on stack
-	 */
-	def f2i_fixup() {
-		var scratch = Regs.SCRATCH;
-		var inout = esp.plus(4 * 0x4); // return address + 3 saves
-		var done = Label.new();
-		push(eax);
-		push(ecx);
-		push(edx);
-		movd_rm_i(eax, 0x7f800000);
-		xor.r_rm(ecx, ecx);
-		movd_r_rm(scratch, inout);
-		movd_r_rm(edx, scratch);
-		and.rm_i(edx, 0x7fffffff);
-		cmp.r_rm(eax, edx); // if NaN -> 0
-		jmpl_near(X86Conds.S, done); // if negative;
-		test_rm_r(scratch, scratch); // signed ? MIN_INT : MAX_INT;
-		movd_rm_i(ecx, 0x80000000);
-		movd_rm_i(eax, 0x7fffffff);
-		cmovns(ecx, eax);
-		bind(done);
-		movd_rm_r(inout, ecx);
-		pop(edx);
-		pop(ecx);
-		pop(eax);
-	}
-	/** stub that converts a double-precision float to an int with virgil
-	 *  truncation semantics
-	 *  @input: 64-bit floating point value on stack
-	 *  @output: 32-bit integer on stack
-	 */
-	def d2i_fixup() {
-		var scratch = Regs.SCRATCH;
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var inout = esp.plus(5 * 0x4); // return address + 4 saves
-		var xmm0_save = esp.plusSSE(0x8);
-		var L1 = Label.new(), L2 = Label.new(), done = Label.new();
-		sub.rm_i(esp, 0x8);
-		push_i(0x41e00000);
-		push_i(0x00000000);
-		movsd_sm_s(xmm0_save, xmm0);
-		movsd_s_sm(sse_scratch, inout.toSSEAddr());
-		ucomisd(sse_scratch, sse_scratch); // if (d == NaN) return 0;
-		jmpl_near(X86Conds.P, L1);
-		ucomisd(sse_scratch, esp.plusSSE(0x0)); // if (d >= 2**31 - 1) return MAX_I32_INT;
-		jmpl_near(X86Conds.C, L2);
-		movd_rm_i(inout, 0x7fffffff);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L2);
-		movd_rm_i(esp.plus(0x4), 0xc1e00000);
-		movsd_s_sm(xmm0, esp.plusSSE(0x0));
-		ucomisd(xmm0, sse_scratch); // if (d <= -2**31) return MIN_I32_INT;
-		jmpl_near(X86Conds.C, L1);
-		movd_rm_i(inout, 0x80000000);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L1);
-		movd_rm_i(inout, 0x0);
-		bind(done);
-		movsd_s_sm(xmm0, xmm0_save);
-		add.rm_i(esp, 4 * 0x4);
-	}
-	// a macro to convert an unsigned long to a floating point value
-	def cvt_ul2fp(dest: SSEReg, a: X86Rm, b: X86Rm, isDouble: bool) {
-		var scratch = Regs.SCRATCH;
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var save = esp.plusSSE(0x0);
-		var L1 = Label.new();
-		push(b);
-		push(a);
-		fild_q(save);
-		movd_r_rm(scratch, b);
-		test_rm_r(scratch, scratch);
-		jmpl_near(X86Conds.NS, L1);
-		push_i(0x5f800000);
-		fadd_d(save);
-		add.rm_i(esp, 0x4);
-		bind(L1);
+	// a macro to convert a long to a floating point value. {slot} is a dedicated
+	// 8-byte frame slot used to hand the value to x87 and take the result back:
+	// fild wants a memory operand, not the top of the stack.
+	def cvt_l2fp(dest: SSEReg, lo: X86Rm, hi: X86Rm, slot: SSEAddr, isDouble: bool) {
+		var slot0 = slot.toX86Addr();
+		movd_rm_rm(slot0, lo, Regs.SCRATCH);
+		movd_rm_rm(slot0.plus(4), hi, Regs.SCRATCH);
+		fild_q(slot);
 		if (isDouble) {
-			fstp_q(save);
-			movsd_s_sm(dest, save);
+			fstp_q(slot);
+			movsd_s_sm(dest, slot);
 		} else {
-			fstp_d(save);
-			movss_s_sm(dest, save);
+			fstp_d(slot);
+			movss_s_sm(dest, slot);
 		}
-		add.rm_i(esp, 0x8);
 	}
-	// a macro to convert a long to a floating point value
-	def cvt_l2fp(dest: SSEReg, a: X86Rm, b: X86Rm, isDouble: bool) {
-		var save = esp.plusSSE(0x0);
-		push(b);
-		push(a);
-		fild_q(save);
-		if (isDouble) {
-			fstp_q(save);
-			movsd_s_sm(dest, save);
-		} else {
-			fstp_d(save);
-			movss_s_sm(dest, save);
-		}
-		add.rm_i(esp, 0x8);
-	}
-	// a macro to convert a floating point value to a long
-	def cvt_fp2l(il: X86Rm, ih: X86Rm, a: SSERm, isDouble: bool) {
+	// a macro to convert a floating point value to a long. {slot} is an 8-byte
+	// frame slot that receives the result; fisttp writes to memory, so no part of
+	// this needs the stack.
+	def cvt_fp2l(slot: SSEAddr, a: SSERm, isDouble: bool) {
 		var sse_scratch = Regs.SSE_SCRATCH;
-		var save = esp.plusSSE(0x0);
-		var ih_save = esp.plus(0x4);
-		var il_save = esp.plus(0x0);
-		sub.rm_i(esp, 0x8);
 		if (!isDouble) cvtss2sd(sse_scratch, a); // if single-precision float
 		else if (SSEReg.?(a)) sse_scratch = SSEReg.!(a); // XXX: cheeky way to save SSEReg
 		else if (SSEAddr.?(a)) movsd_s_sm(sse_scratch, a);
-		movsd_sm_s(save, sse_scratch);
-		fld_q(save);
-		fisttp_q(save);
-		movd_rm_rm(il, il_save, null);
-		movd_rm_rm(ih, ih_save, null);
-		add.rm_i(esp, 0x8);
+		movsd_sm_s(slot, sse_scratch);
+		fld_q(slot);
+		fisttp_q(slot);
 	}
-	// a macro to convert a floating point value to an unsigned long
-	def cvt_fp2ul(il: X86Rm, ih: X86Rm, a: SSERm, isDouble: bool) {
+	// a macro to convert a floating point value in [0, 2**64) to an unsigned long.
+	// The stub takes its argument and leaves its result on the stack, so
+	// unlike {cvt_fp2l} this one has to move esp. {il}/{ih} must be registers.
+	def cvt_fp2ul(il: X86Reg, ih: X86Reg, a: SSERm, isDouble: bool) {
 		var sse_scratch = Regs.SSE_SCRATCH;
 		var save = esp.plusSSE(0x0);
-		sub.rm_i(esp, 0x8);
+		// read {a} before moving esp: it may be a spill slot addressed off esp.
 		if (!isDouble) cvtss2sd(sse_scratch, a); // if single-precision float
 		else if (SSEReg.?(a)) sse_scratch = SSEReg.!(a); // XXX: cheeky way to save SSEReg
 		else if (SSEAddr.?(a)) movsd_s_sm(sse_scratch, a);
+		sub.rm_i(esp, 0x8);
 		movsd_sm_s(save, sse_scratch);
 		var name = "d2ul";
 		var addr = mach.stubMap[name].0;
@@ -907,7 +542,7 @@ class X86MacroAssembler extends X86Assembler {
 		pop(il);
 		pop(ih);
 	}
-	/** stub that converts a double-precision float to a long
+	/** stub that converts a double-precision float in [0, 2**64) to an unsigned long
 	 *  @input: 64-bit floating point value on stack
 	 *  @output: 64-bit long on stack
 	 */
@@ -940,146 +575,6 @@ class X86MacroAssembler extends X86Assembler {
 		bind(done);
 		movsd_s_sm(xmm0, xmm0_save);
 		add.rm_i(esp, 0x8);
-	}
-	def ulong_truncfp(il: X86Rm, ih: X86Rm, a: SSERm, isDouble: bool) {
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var save = esp.plusSSE(0x0);
-		sub.rm_i(esp, 0x8);
-		if (!isDouble) cvtss2sd(sse_scratch, a); // if single-precision float
-		else if (SSEReg.?(a)) sse_scratch = SSEReg.!(a); // XXX: cheeky way to save SSEReg
-		else if (SSEAddr.?(a)) movsd_s_sm(sse_scratch, a);
-		movsd_sm_s(save, sse_scratch);
-		var name = "d2ul_fixup";
-		var addr = mach.stubMap[name].0;
-		if (addr == null) {
-			addr = Address.new(mach.codeRegion, name);
-			mach.stubMap[name] = (addr, gen_d2ul_fixup_stub(mach, _, _, codeStartOffset));
-		}
-		call_addr(addr);
-		pop(il);
-		pop(ih);
-	}
-	/** stub that converts a double-precision float to an unsigned long with
-	 *  virgil truncation semantics
-	 *  @input: 64-bit floating point value on stack
-	 *  @output: 64-bit unsigned long on stack
-	 */
-	def d2ul_fixup() {
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var inout = esp.plusSSE(5 * 0x4); // return value + 4 saves
-		var inout_il = inout.toX86Addr();
-		var inout_ih = esp.plus(6 * 0x4); // return value + 5 saves
-		var ih_save = esp.plus(0x4);
-		var il_save = esp.plus(0x0);
-		var xmm0_save = esp.plusSSE(0x8);
-		var L1 = Label.new(), L2 = Label.new();
-		var L3 = Label.new(), done = Label.new();
-		sub.rm_i(esp, 2 * 0x8);
-		movsd_sm_s(xmm0_save, xmm0);
-		movsd_s_sm(xmm0, inout);
-		ucomisd(xmm0, xmm0); // if (d == NaN) return 0;
-		jmpl_near(X86Conds.P, L1);
-		xorpd(sse_scratch, sse_scratch);
-		ucomisd(sse_scratch, xmm0); // if (d <= 0) return 0;
-		jmpl_near(X86Conds.NC, L1);
-		movd_rm_i(il_save, 0x00000000);
-		movd_rm_i(ih_save, 0x43f00000);
-		movsd_s_sm(sse_scratch, esp.plusSSE(0x0));
-		ucomisd(xmm0, sse_scratch); // if (d >= 2**64) return MAX_U64_INT;
-		jmpl_near(X86Conds.NC, L2);
-		movd_rm_i(ih_save, 0x43e00000);
-		movsd_s_sm(sse_scratch, esp.plusSSE(0x0));
-		ucomisd(xmm0, sse_scratch); // if (d >= 2**63) return ((unsigned long) (d - 2**63)) + MIN_I64_INT;
-		jmpl_near(X86Conds.NC, L3);
-		movsd_sm_s(inout, xmm0); // else return (unsigned long) d;
-		fld_q(inout);
-		fisttp_q(inout);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L2);
-		movd_rm_i(inout_il, 0xffffffff);
-		movd_rm_i(inout_ih, 0xffffffff);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L3);
-		subsd(xmm0, sse_scratch);
-		movsd_sm_s(inout, xmm0);
-		fld_q(inout);
-		fisttp_q(inout);
-		add.rm_i(inout_ih, 0x80000000);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L1);
-		xorpd(xmm0, xmm0);
-		movsd_sm_s(inout, xmm0);
-		bind(done);
-		movsd_s_sm(xmm0, xmm0_save);
-		add.rm_i(esp, 2 * 0x8);
-	}
-	// a macro to convert a floating point value to a long
-	def long_truncfp(il: X86Rm, ih: X86Rm, a: SSERm, isDouble: bool) {
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var save = esp.plusSSE(0x0);
-		sub.rm_i(esp, 0x8);
-		if (!isDouble) cvtss2sd(sse_scratch, a); // if single-precision float
-		else if (SSEReg.?(a)) sse_scratch = SSEReg.!(a); // XXX: cheeky way to save SSEReg
-		else if (SSEAddr.?(a)) movsd_s_sm(sse_scratch, a);
-		movsd_sm_s(save, sse_scratch);
-		var name = "d2l_fixup";
-		var addr = mach.stubMap[name].0;
-		if (addr == null) {
-			addr = Address.new(mach.codeRegion, name);
-			mach.stubMap[name] = (addr, gen_d2l_fixup_stub(mach, _, _, codeStartOffset));
-		}
-		call_addr(addr);
-		pop(il);
-		pop(ih);
-	}
-	/** stub that converts a double-precision float to a long with virgil
-	 *  truncation semantics
-	 *  @input: 64-bit floating point value on stack
-	 *  @output: 64-bit long on stack
-	 */
-	def d2l_fixup() {
-		var scratch = Regs.SCRATCH;
-		var sse_scratch = Regs.SSE_SCRATCH;
-		var inout = esp.plusSSE(5 * 0x4); // return value + 4 saves
-		var inout_il = inout.toX86Addr();
-		var inout_ih = esp.plus(6 * 0x4); // return value + 5 saves
-		var ih_save = esp.plus(0x4);
-		var il_save = esp.plus(0x0);
-		var xmm0_save = esp.plusSSE(0x8);
-		var L1 = Label.new(), L2 = Label.new();
-		var L3 = Label.new(), done = Label.new();
-		sub.rm_i(esp, 2 * 0x8);
-		movsd_sm_s(xmm0_save, xmm0);
-		movsd_s_sm(xmm0, inout);
-		ucomisd(xmm0, xmm0);
-		jmpl_near(X86Conds.P, L1); // if (d == NaN) return 0;
-		movd_rm_i(ih_save, 0xc3e00000);
-		movd_rm_i(il_save, 0x00000000);
-		movsd_s_sm(sse_scratch, esp.plusSSE(0x0));
-		ucomisd(sse_scratch, xmm0); // if (d <= -2**63) return MIN_I64_INT;
-		jmpl_near(X86Conds.NC, L2);
-		movd_rm_i(ih_save, 0x43e00000);
-		movsd_s_sm(sse_scratch, esp.plusSSE(0x0));
-		ucomisd(xmm0, sse_scratch); // if (d >= 2**63) return MAX_I64_INT;
-		jmpl_near(X86Conds.NC, L3);
-		movsd_sm_s(inout, xmm0); // else return (long)d;
-		fld_q(inout);
-		fisttp_q(inout);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L3);
-		movd_rm_i(inout_il, 0xffffffff);
-		movd_rm_i(inout_ih, 0x7fffffff);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L2);
-		movd_rm_i(inout_il, 0x0);
-		movd_rm_i(inout_ih, 0x80000000);
-		jmpl_near(X86Conds.ALWAYS, done);
-		bind(L1);
-		xorpd(xmm0, xmm0);
-		movsd_sm_s(inout, xmm0);
-		bind(done);
-		movsd_s_sm(xmm0, xmm0_save);
-		add.rm_i(esp, 2 * 0x8);
 	}
 	// a macro to perform bit equality for floating point values
 	def fp_bit_eq(dest: X86Reg, a: SSEReg, b: SSERm, isDouble: bool) {

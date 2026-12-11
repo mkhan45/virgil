@@ -1,0 +1,4 @@
+//@seman
+class D1 describes A { }
+class D2 describes A { }  // lenient
+class A descriptor D1 { }

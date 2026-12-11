@@ -115,6 +115,7 @@ class FunctionInfo {
 class WasmGcTarget extends Target {
 	def test: bool;
 	var includeSection: WasmSection.set;
+	def intNorm = IntNormalizers.I64LE;
 
 	new(name: string, test) super(name) {
 		typedMain = !test;
@@ -130,6 +131,7 @@ class WasmGcTarget extends Target {
 		compiler.NormConfig.GetScalar = getScalar;
 		compiler.setLinkingModel(LinkingModel.WASM, LinkingModel.WASM);
 
+		compiler.NormConfig.MaxScalarWidth = intNorm.width;
 		compiler.NormConfig.MixedArrays = false;
 		compiler.NormConfig.ArrayLengthType = Int.TYPE;
 		compiler.NormConfig.ArrayIndexType = Int.TYPE;
@@ -145,21 +147,21 @@ class WasmGcTarget extends Target {
 			x: BoolType => return Scalar.B32;
 			x: IntType => return if(x.width <= 32, Scalar.B32 | Scalar.B64, Scalar.B64);
 			x: FloatType => return if(x.is64, Scalar.F64 | Scalar.B64, Scalar.F32 | Scalar.B32);
+			x: FuncType => return Scalar.Func;
+			x: AnyFuncType => return Scalar.Func;
 			_ => return Scalar.Ref;
 		}
 	}
 	def configureProgram(prog: Program) {
-		def intNorm = IntNormalizers.I64LE;
 		var mach = MachProgram.new(prog, FUNCTIONS_SPACE, RECORD_SPACE, intNorm);
 		prog.tprog = mach;
-		MachModule.install(prog, mach);
 		mach.runtime = MachRuntime.new(mach);
 		// EBM: Note that Pointer use is somewhat limited on WasmGc
 		// (these restrictions are not all set up yet)
 		// - atContents and atElement work only on off-heap ranges (give bounds trap otherwise)
 		// - atObject is prohibited
 		// - atField works on off-heap Refs
-		var cirt = CiRuntime_TypeCon.new(MachModule.PTR_32.create0(), prog.typeCache);
+		def cirt = mach.runtime.typeCon;
 		cirt.mixedArrays = false;
 		prog.typeEnv.add(cirt);
 	}
@@ -207,7 +209,7 @@ class WasmGcTarget extends Target {
 
 		// Lower to machine level from V3 level
 		def config = MachLoweringConfig.new();
-		config.MachLoweringFactory = WasmGcLowering.new(wasm, this, _, _, _);
+		config.MachLoweringFactory = WasmGcLowering.new(wasm, _, _, _);
 		config.ImplicitNullChecks = true;
 		config.ExplicitDivChecks = true;
 		config.Int32Arith = true;
@@ -351,8 +353,9 @@ class WasmGcTarget extends Target {
 			wasm.indirectAdapterFor[meth] = findex;
 			wasm.indirectAdapterIndexFor[meth] = i + 1;  // + 1 to skip the null entry
 			wasm.indirectAdapterVector.put(meth);
-			var sigIdx = wasm.addSig(Oop.TYPE, meth.sig);
-			var fi = FunctionInfo.new(FunctionInfoKind.Indirect, Oop.TYPE, meth.sig, sigIdx, meth, findex);
+			def machAnyRefType = wasm.mach.machType(MachModule.getAnyRefType());
+			var sigIdx = wasm.addSig(machAnyRefType, meth.sig);
+			var fi = FunctionInfo.new(FunctionInfoKind.Indirect, machAnyRefType, meth.sig, sigIdx, meth, findex);
 			table0Infos.put(fi);
 			functionInfos.put(fi);
 			if (WasmGcComponent.printSection.FUNCTION ||
@@ -389,8 +392,19 @@ class WasmGcTarget extends Target {
 			}
 			wasm.indirectTableBase[mtable] = table0Infos.length + 1;  // account for null entry
 			var rootSig: Signature = null;
+			// Find a non-null method to use as placeholder for null entries
+			// (null entries = no live instances, but we need table slots for proper indexing)
+			var recentMethod: IrMethod;
 			for (m in mtable.table) {
 				if (m == null) continue;
+				recentMethod = m;
+				break;
+			}
+			for (m0 in mtable.table) {
+				// m0 == null means there are no instances -
+				// but we still need an entry for proper indexing
+				var m = if(m0 == null, recentMethod, m0);
+				recentMethod = m;
 				if (rootSig == null) rootSig = m.sig;
 				if (CLOptions.PRINT_WASM_GC.get()) {
 					printDetail().put3("Request indirect adapter for mtable for %q.%q{%d}",
@@ -399,8 +413,9 @@ class WasmGcTarget extends Target {
 				wasm.requestIndirectAdapter(m);
 				var findex = functionInfos.length;
 				wasm.indirectAdapterFor[m] = findex;
-				var sigIdx = wasm.addSig(Oop.TYPE, m.sig);
-				var fi = FunctionInfo.new(FunctionInfoKind.Indirect, Oop.TYPE, m.sig, sigIdx, m, findex);
+				def machAnyRefType = wasm.mach.machType(MachModule.getAnyRefType());
+				var sigIdx = wasm.addSig(machAnyRefType, m.sig);
+				var fi = FunctionInfo.new(FunctionInfoKind.Indirect, machAnyRefType, m.sig, sigIdx, m, findex);
 				table0Infos.put(fi);
 				wasm.indirectAdapterIndexFor[m] = table0Infos.length;
 				wasm.indirectAdapterVector.put(m);
@@ -633,7 +648,7 @@ class WasmGcTarget extends Target {
 				printSectionInfo("Table Section", sb);
 			}
 			out.startSection(WasmSection.TABLE.code);
-			out.putb(ntables);  // number of tables
+			out.put_uleb32(u32.!(ntables));  // number of tables
 			for (i < ntables) {
 				var entry = tableInfos[i];
 				var kind = entry.0; var tab = entry.1;
@@ -652,8 +667,9 @@ class WasmGcTarget extends Target {
 					}
 					Indirect(rSig) => {
 						var rootSig = if(rSig == null, Signature.new(null, [], []), rSig);
-						var sigidx = wasm.addSig(Oop.TYPE, rootSig);
-						var fsig = wasm.getSig(Oop.TYPE, rootSig);
+						def machAnyRefType = wasm.mach.machType(MachModule.getAnyRefType());
+						var sigidx = wasm.addSig(machAnyRefType, rootSig);
+						var fsig = wasm.getSig(machAnyRefType, rootSig);
 						var wft = wasm.gcTypeTable.addSignature(fsig);
 						var wvt = WasmValueType.RefNull(wft);
 
@@ -849,7 +865,7 @@ class WasmGcTarget extends Target {
 				}
 				var exportIndex = 0;
 				out.startSection(WasmSection.EXPORT.code);
-				out.putb(numExports);
+				out.put_uleb32(u32.!(numExports));
 				// export entry
 				out.str(mainName);
 				out.putb(WasmExternal.FUNCTION);
@@ -1111,7 +1127,21 @@ class WasmGcTarget extends Target {
 		return out;
 	}
 	def layoutAllRecordsAndFuncs(wasm: WasmGcProgram, m: MachProgram) {
+		var methods = m.prog.ir.methods;
+		for (i < methods.length) queueRecordConsts(m, methods[i].ssa);
 		Vectors.drain(m.recordQueue, 0, layoutRecord(wasm, m, _));
+	}
+	// The mach-level optimizer can fold allocations into records that lowering never saw.
+	private def queueRecordConsts(m: MachProgram, graph: SsaGraph) {
+		if (graph == null) return;
+		for (b in graph.bfBlocks(null)) {
+			for (i = b.next; i != b; i = i.next) {
+				for (e in SsaInstr.!(i).inputs) {
+					var c = e.dest;
+					if (SsaConst.?(c) && Record.?(SsaConst.!(c).val)) addrOfRecord(m, Record.!(SsaConst.!(c).val));
+				}
+			}
+		}
 	}
 	private def layoutRecord(wasm: WasmGcProgram, m: MachProgram, r: Record) {
 		for (v in r.values) layoutVal(wasm, m, v);
@@ -1174,7 +1204,7 @@ class WasmGcTarget extends Target {
 
 		// add Record info
 		var ri = decl.recordIndex;
-		var crs = wasm.mach.prog.compRecords;
+		var crs = wasm.mach.prog.state.compRecords;
 		var r: Record;
 		if (ri < crs.length && (r = crs[ri]) != null) {
 			recordInfo[r.id] = cls;
@@ -1234,7 +1264,6 @@ class WasmGcProgram extends WasmProgram {
 
 	// Indicates the dispatch adapter function number for a given method
 	def dispatchAdapterFor = HashMap<IrMethod, int>.new(IrMethod.uid, IrMethod.==);
-	var dispatchAdapterBase: u32 = 0;  // function index of first dispatch adapter
 
 	// Maps from method table to corresponding dispatch tables (Wasm table number)
 	def dispatchTableFor = HashMap<IrMtable, int>.new(IrItem.uid, IrMtable.==);
@@ -1268,7 +1297,7 @@ class WasmGcProgram extends WasmProgram {
 			}
 			indirectAdapterFor[m] = -1;
 			indirectAdapterRequests.put(m);
-			addSig(Oop.TYPE, m.sig);
+			addSig(mach.machType(MachModule.getAnyRefType()), m.sig);
 		}
 	}
 	def requestIndirectTable(m: IrMtable) {
@@ -1333,9 +1362,6 @@ class WasmGcProgram extends WasmProgram {
 				      getMethodName(m), null);
 		if (m.machIndex < 0) context.fail1("method not assigned an index: %q", m.renderLong);
 		requestIndirectAdapter(m);
-	}
-	def addIrMethods() -> void {
-		context.fail("addIrMethods called for WasmGc target");
 	}
 	def addIrMethodsGc(infos: Vector<FunctionInfo>) -> Vector<IrMethod> {
 		var methods = mach.prog.ir.methods;
@@ -1406,9 +1432,6 @@ class WasmGcProgram extends WasmProgram {
 			var sb = Strings.format3("Adding method %s; sig idx=#%d entry #%d", name, sigIdx, m.machIndex);
 			printSectionInfo("Function/Element Section", sb);
 		}
-	}
-	def addMtable(m: IrItem, addr: Addr) {
-		context.fail("addMtable called for WasmGc target");
 	}
 	// Adds to the gcTypeTable all non-class heap types.
 	def addIrModule(module: IrModule) {

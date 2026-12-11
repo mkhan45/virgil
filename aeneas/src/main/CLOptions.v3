@@ -4,8 +4,6 @@
 // Command-line options to the compiler.
 component CLOptions {
 	def options = BasicOptions.new();
-	def x = options.setUnmatched = setUnmatchedOption;
-	def o = options;
 	def actionOpt = OptionGroup.new("ACTION", options);
 	def sharedOpt = OptionGroup.new("SHARED", options);
 	def runOpt = OptionGroup.new("RUN", options);
@@ -29,16 +27,24 @@ component CLOptions {
 	def DEBUG   = actionOpt.newBoolOption("debug", false,
 		"Debug the input .v3 files with the built-in interpreter.");
 	// Language options
-	def READONLY_ARRAYS	= if(Debug.UNSTABLE, langOpt.newBoolOption("read-only-arrays", false,
+	def READONLY_ARRAYS	= if(Version.UNSTABLE, langOpt.newBoolOption("lang:read-only-arrays", false,
 		"Enable read-only array and range types."), falseOption);
-	def COVARIANT_ARRAYS	= if(Debug.UNSTABLE, langOpt.newBoolOption("covariant-arrays", false,
+	def COVARIANT_ARRAYS	= if(Version.UNSTABLE, langOpt.newBoolOption("lang:covariant-arrays", false,
 		"Enable covariance for read-only array and range types."), falseOption);
-	def LEGACY_INFER	= langOpt.newBoolOption("legacy-infer", true,
+	def OPEN_TYPES		= if(Version.UNSTABLE, langOpt.newBoolOption("lang:open-types", false,
+		"Enable open variant types with subtype hierarchies."), falseOption);
+	def LEGACY_INFER	= langOpt.newBoolOption("lang:legacy-infer", true,
 		"Use legacy type inference algorithm.");
-	def FUN_EXPRS		= langOpt.newBoolOption("fun-exprs", true,
+	def FUN_EXPRS		= langOpt.newBoolOption("lang:fun-exprs", true,
 		"Enable function expressions.").onSet(implySimpleBodies);
-	def SIMPLE_BODIES	= langOpt.newBoolOption("simple-bodies", true,
+	def SIMPLE_BODIES	= langOpt.newBoolOption("lang:simple-bodies", true,
 		"Enable simple function body syntax and return type inference.");
+	def DESCRIPTORS	= if(Version.UNSTABLE, langOpt.newBoolOption("lang:descriptors", false,
+		"Enable descriptors."), falseOption);
+	// Optimization and representation options.
+	def DESCEXT		= if(Version.UNSTABLE, sharedOpt.newBoolOption("descext", false,
+		"Force described objects to use their descriptor as the object header.")
+		.onSet(implyDescriptors), falseOption);
 	def OPT			= sharedOpt.newStringOption("opt", null,
 		"Set optimization configuration options.");
 	def O0			= sharedOpt.newEmptyOption("O0",
@@ -49,6 +55,8 @@ component CLOptions {
 		"Set optimization level 2.");
 	def O3			= sharedOpt.newEmptyOption("O3",
 		"Set optimization level 3.");
+	def O4			= sharedOpt.newEmptyOption("O4",
+		"Set optimization level 4.");
 	def MAXR		= sharedOpt.newIntOption("maxr", 100000,
 		"Limit the maximum number of return values in normalization.");
 	def MAXP		= sharedOpt.newIntOption("maxp", 100000,
@@ -59,22 +67,14 @@ component CLOptions {
 		"Limit the maximum number of scalars allowed for auto-unboxing variant types.");
 	def INLINE		= sharedOpt.newMatcherOption("inline",
 		"Force inlining of direct calls to the given method(s).");
-	def FIRST_ENABLED	= sharedOpt.newIntOption("first-enabled", -1,
-		"First optimization decision enabled (count from 1)");
-	def LAST_ENABLED	= sharedOpt.newIntOption("last-enabled", Int.MAX_VALUE,
-		"Last optimization decision enabled (count from 1)");
-	def FIRST_DISABLED	= sharedOpt.newIntOption("first-disabled", Int.MAX_VALUE,
-		"First optimization decision disabled (count from 1)");
-	def LAST_DISABLED	= sharedOpt.newIntOption("last-disabled", -1,
-		"Last optimization decision disabled (count from 1)");
 	def LICM		= sharedOpt.newBoolOption("licm", false,
 		"Optimize with loop invariant code motion.");
 	def USE_GLOBALREGALLOC	= sharedOpt.newMatcherOption("global-regalloc",
 		"Optimize with global register allocator.");
+	def REGALLOC_COALESCE	= sharedOpt.newBoolOption("regalloc-coalesce", false,
+		"Coalesce move-related variables in the global register allocator.");
 	def UNBOX_VARIANTS	= sharedOpt.newStringOption("unbox-variants", null,
 		"Optimize matching variants by unboxing.");
-	def UNBOX_VARIANT_CASES	= sharedOpt.newStringOption("unbox-variant-cases", null,
-		"Optimize all non-recursive variants by unboxing.");
 	def REDEF_FIELD		= sharedOpt.newStringOption("redef-field", null,
 		"Redefine one or more program fields, setting them to the given values.");
 	// Debugging options
@@ -145,8 +145,12 @@ component CLOptions {
 		"Run the input .v3 files as parse, semantic, or execute tests.");
 	def TEST_ST		= testOpt.newBoolOption("test.st", false,
 		"Convert input .v3 files from execution tests to stacktrace tests.");
+	def TEST_PE		= testOpt.newBoolOption("test.pe", false,
+		"Convert input .v3 files from execution tests to partial evaluation tests.");
 	def TEST_GC		= testOpt.newStringOption("test.gc", "",
 		"Interpret input .v3 files as execute tests and list ones that allocate into the given output file.");
+	def TEST_UPDATE		= testOpt.newBoolOption("test.update", false,
+		"Update test case expectations to match outcomes of these runs.");
 	def EXPECT		= testOpt.newPathOption("expect", null,
 		"Load the file that contains a set of expected test failures.");
 	def RA			= testOpt.newBoolOption("ra", false,
@@ -172,6 +176,8 @@ component CLOptions {
 		"Analyze code coverage at instruction granularity.");
 	def DEBUG_EXTENSION = runOpt.newBoolOption("debug-extension", false,
 		"Set debugger to extension mode.");
+	def DEBUG_TTY = runOpt.newBoolOption("debug-tty", false,
+		"Edit debugger input lines, with history and tab completion; requires a terminal in non-canonical mode without echo.");
 	// User options
 	def MULTIPLE		= compileOpt.newBoolOption("multiple", false,
 		"Compile each input .v3 file as a separate program, sharing any -rt.files.");
@@ -186,6 +192,8 @@ component CLOptions {
 		"Set an explicit name for the compilation results.");
 	def SYMBOLS		= compileOpt.newBoolOption("symbols", false,
 		"Output symbols into the compiled binary.");
+	def RELEASE_SSA		= compileOpt.newBoolOption("release-ssa", true,
+		"Release each method's SSA graph once its machine code has been emitted.");
 	def DWARF		= compileOpt.newBoolOption("dwarf", false,
 		"Output dwarf debug information into the compiled binary.");
 	def DWARF_CWD		= compileOpt.newPathOption("dwarf-cwd", ".",
@@ -210,7 +218,7 @@ component CLOptions {
 	def JVM_HEAP_INIT_METH_SIZE = jvmOpt.newSizeOption("jvm.heap-init-method-size", 60000,
 		"Set the maximum size of the synthesized JVM stub that initializes the Virgil heap.");
 	// Wasm target options
-	def SHADOW_STACK_SIZE	= wasmOpt.newSizeOption("shadow-stack-size", 0,
+	def SHADOW_STACK_SIZE	= wasmOpt.newSize64Option("shadow-stack-size", 0,
 		"Set the shadow stack size of the compiled program, enabling GC root finding.");
 	def SHADOW_STACK_PERCENT= wasmOpt.newSizeOption("shadow-stack-percent", 0,
 		"Set the shadow stack size as the given percentage of the heap size.");
@@ -244,9 +252,9 @@ component CLOptions {
 	def WASM_GC_USE_REF_TEST = wasmgcOpt.newBoolOption("wasm-gc-use-ref-test", false,
 		"Use REF_TEST/REF_CAST instead of a tag range check.");
 	// Runtime options
-	def HEAP_SIZE		= rtOpt.newSizeOption("heap-size", 0,
+	def HEAP_SIZE		= rtOpt.newSize64Option("heap-size", 0,
 		"Set the heap size of the compiled program.");
-	def STACK_SIZE		= rtOpt.newSizeOption("stack-size", 0,
+	def STACK_SIZE		= rtOpt.newSize64Option("stack-size", 0,
 		"Set the stack size of the compiled program, enabling robust stack overflow checking.");
 	def RESERVED_CODE_SIZE	= rtOpt.newSizeOption("reserved-code-size", 0,
 		"Set the reserved code size of the compiled program for supplemental code post-compilation.");
@@ -274,10 +282,15 @@ component CLOptions {
 		"Enable GC testing mode where every allocation triggers a collection.");
 	def RT_FP		= rtOpt.newBoolOption("rt.fp", false,
 		"Enable frame pointer in compiled code.");
+	def RT_THREADS		= rtOpt.newBoolOption("rt.threads", false,
+		"Reserve a register for the thread-local storage pointer on targets that support it.");
+	def RT_TAGGED_REFS	= rtOpt.newBoolOption("rt.tagged-refs", true,
+		"Enable tagged references in the runtime.");
 	def RT_FILES		= rtOpt.newOption("rt.files", Array<string>.new(0), "=<path*>", parseStringArray,
 		"Set a list of .v3 files that are included with every compiled program (with -multiple).");
 	def IR_ALLOC		= rtOpt.newBoolOption("ir-alloc", false,
 		"Generate the allocation stub as compiler IR instead of an assembly stub.");
+
 
 	def parseMatcher(str: string) -> VstMatcher {
 		if (str == null) return VstMatcher.All;
@@ -368,6 +381,9 @@ class OptionGroup(name: string, o: BasicOptions) {
 	def newSizeOption(name: string, defval: u32, help: string) -> Option<u32> {
 		return add(o.newSizeOption(name, defval), "=<int[K|M|G]>", help);
 	}
+	def newSize64Option(name: string, defval: u64, help: string) -> Option<u64> {
+		return add(o.newSize64Option(name, defval), "=<int[K|M|G|T]>", help);
+	}
 	def newAddrOption(name: string, defval: u64, help: string) -> Option<u64> {
 		return add(o.newAddrOption(name, defval), "=<address>", help);
 	}
@@ -397,4 +413,7 @@ class OptionGroup(name: string, o: BasicOptions) {
 }
 def implySimpleBodies(val: bool) {
 	if (val) CLOptions.SIMPLE_BODIES.val = true;
+}
+def implyDescriptors(val: bool) {
+	if (val) CLOptions.DESCRIPTORS.val = true;
 }

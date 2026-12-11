@@ -1,0 +1,21 @@
+//@execute 0=1; 1=2; 2=3
+// Closure of variant method with multiple sibling subtypes
+type A {
+    case _;
+    def kind() -> int { return 1; }
+}
+type B extends A {
+    case P;
+    def kind() -> int { return 2; }
+}
+type C extends A {
+    case R;
+    def kind() -> int { return 3; }
+}
+def main(arg: int) -> int {
+    var a: A;
+    if (arg == 1) a = B.P;
+    if (arg == 2) a = C.R;
+    var f = a.kind;
+    return f();
+}

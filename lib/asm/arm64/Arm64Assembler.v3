@@ -13,7 +13,7 @@ enum RegShift { LSL, LSR, ASR, NONE } // NONE shift is reserved for instructions
 enum DataRegExtend { UXTB, UXTH, UXTW, UXTX, SXTB, SXTH, SXTW, SXTX }
 // Register extensions in load/store instructions.
 enum MemRegExtend(id: u3) { UXTW(2), LSL(3), SXTW(6), SXTX(7) }
-enum Arm64PatchKind { REL_IMM19, ABS_IMM16, REL_IMM26 }
+enum Arm64PatchKind { REL_IMM19, ABS_IMM16, REL_IMM26, REL_ADR21 }
 
 // Base class for all Arm64 registers, numbers 0-32.
 class Arm64Reg(regnum: u5) {}
@@ -33,8 +33,10 @@ class Arm64Gpr extends Arm64Reg {
 
 // SIMD and floating point registers.
 class Arm64Sfr extends Arm64Reg {
-	def name: string;
-	new(name, regnum: u5) super(regnum) {}
+	def name: string;    // "v0" etc. for SIMD/vector operations
+	def name_s: string;  // "s0" etc. for single-precision scalar FP
+	def name_d: string;  // "d0" etc. for double-precision scalar FP
+	new(name, name_s, name_d, regnum: u5) super(regnum) {}
 }
 
 // Global constants for all Arm64 Registers.
@@ -57,22 +59,22 @@ component Arm64Regs {
 	def R30 = Arm64Gpr.new("x30", "w30", 30), SP = Arm64Gpr.new("sp", "wsp", 31);
 	def RZR = Arm64Gpr.new("xzr", "wzr", 31);
 
-	def V0 = Arm64Sfr.new("v0", 0), V1 = Arm64Sfr.new("v1", 1);
-	def V2 = Arm64Sfr.new("v2", 2), V3 = Arm64Sfr.new("v3", 3);
-	def V4 = Arm64Sfr.new("v4", 4), V5 = Arm64Sfr.new("v5", 5);
-	def V6 = Arm64Sfr.new("v6", 6), V7 = Arm64Sfr.new("v7", 7);
-	def V8 = Arm64Sfr.new("v8", 8), V9 = Arm64Sfr.new("v9", 9);
-	def V10 = Arm64Sfr.new("v10", 10), V11 = Arm64Sfr.new("v11", 11);
-	def V12 = Arm64Sfr.new("v12", 12), V13 = Arm64Sfr.new("v13", 13);
-	def V14 = Arm64Sfr.new("v14", 14), V15 = Arm64Sfr.new("v15", 15);
-	def V16 = Arm64Sfr.new("v16", 16), V17 = Arm64Sfr.new("v17", 17);
-	def V18 = Arm64Sfr.new("v18", 18), V19 = Arm64Sfr.new("v19", 19);
-	def V20 = Arm64Sfr.new("v20", 20), V21 = Arm64Sfr.new("v21", 21);
-	def V22 = Arm64Sfr.new("v22", 22), V23 = Arm64Sfr.new("v23", 23);
-	def V24 = Arm64Sfr.new("v24", 24), V25 = Arm64Sfr.new("v25", 25);
-	def V26 = Arm64Sfr.new("v26", 26), V27 = Arm64Sfr.new("v27", 27);
-	def V28 = Arm64Sfr.new("v28", 28), V29 = Arm64Sfr.new("v29", 29);
-	def V30 = Arm64Sfr.new("v30", 30), V31 = Arm64Sfr.new("v31", 31);
+	def V0  = Arm64Sfr.new("v0",  "s0",  "d0",  0),  V1  = Arm64Sfr.new("v1",  "s1",  "d1",  1);
+	def V2  = Arm64Sfr.new("v2",  "s2",  "d2",  2),  V3  = Arm64Sfr.new("v3",  "s3",  "d3",  3);
+	def V4  = Arm64Sfr.new("v4",  "s4",  "d4",  4),  V5  = Arm64Sfr.new("v5",  "s5",  "d5",  5);
+	def V6  = Arm64Sfr.new("v6",  "s6",  "d6",  6),  V7  = Arm64Sfr.new("v7",  "s7",  "d7",  7);
+	def V8  = Arm64Sfr.new("v8",  "s8",  "d8",  8),  V9  = Arm64Sfr.new("v9",  "s9",  "d9",  9);
+	def V10 = Arm64Sfr.new("v10", "s10", "d10", 10), V11 = Arm64Sfr.new("v11", "s11", "d11", 11);
+	def V12 = Arm64Sfr.new("v12", "s12", "d12", 12), V13 = Arm64Sfr.new("v13", "s13", "d13", 13);
+	def V14 = Arm64Sfr.new("v14", "s14", "d14", 14), V15 = Arm64Sfr.new("v15", "s15", "d15", 15);
+	def V16 = Arm64Sfr.new("v16", "s16", "d16", 16), V17 = Arm64Sfr.new("v17", "s17", "d17", 17);
+	def V18 = Arm64Sfr.new("v18", "s18", "d18", 18), V19 = Arm64Sfr.new("v19", "s19", "d19", 19);
+	def V20 = Arm64Sfr.new("v20", "s20", "d20", 20), V21 = Arm64Sfr.new("v21", "s21", "d21", 21);
+	def V22 = Arm64Sfr.new("v22", "s22", "d22", 22), V23 = Arm64Sfr.new("v23", "s23", "d23", 23);
+	def V24 = Arm64Sfr.new("v24", "s24", "d24", 24), V25 = Arm64Sfr.new("v25", "s25", "d25", 25);
+	def V26 = Arm64Sfr.new("v26", "s26", "d26", 26), V27 = Arm64Sfr.new("v27", "s27", "d27", 27);
+	def V28 = Arm64Sfr.new("v28", "s28", "d28", 28), V29 = Arm64Sfr.new("v29", "s29", "d29", 29);
+	def V30 = Arm64Sfr.new("v30", "s30", "d30", 30), V31 = Arm64Sfr.new("v31", "s31", "d31", 31);
 
 	def GPRS = [
 		 R0,  R1,  R2,  R3,  R4,  R5,  R6,  R7,  R8,  R9, R10, R11, R12, R13, R14, R15,
@@ -148,15 +150,13 @@ class Arm64Assembler(w: DataWriter) {
 	private def ones = Arm64Gpr.new("", "", 0x1F); // register with all ones for regnum
 
 	def svc() -> this { emit(0xD4000001); }
+	def udf() -> this { emit(0x00000000); }	// permanently undefined; raises SIGILL
 
 	// -------------------Address patching functions------------------------------------
 
 	// Get int at position pos in w. TODO: Add to w methods?
 	private def get_b32(pos: int) -> int {
-		return int.view(w.data[pos])
-			| (int.view(w.data[pos + 1]) << 8)
-			| (int.view(w.data[pos + 2]) << 16)
-			| (int.view(w.data[pos + 3]) << 24);
+		return int.pack<(byte, byte, byte, byte)>((w.data[pos + 3], w.data[pos + 2], w.data[pos + 1], w.data[pos]));
 	}
 
 	def patch_ABS_i16(pos: int, imm: i16) -> this {
@@ -164,14 +164,33 @@ class Arm64Assembler(w: DataWriter) {
 		def immMask = 0xFFE0001F;
 		def instr = get_b32(pos);
 		w.at(pos);
-		w.put_b32(instr & immMask | (int.view(imm) << 5));
+		w.put_b32(instr & immMask | int.pack<(u16, u5)>((u16.view(imm), 0)));
 		w.at(oldPos);
 	}
 	def patch_REL_i26(pos: int, imm: i26) -> this {
 		def oldPos = w.pos;
 		def immMask = 0xFC000000;
 		def instr = get_b32(pos);
-		w.put_b32(instr & immMask | int.view(imm));	
+		w.at(pos);
+		w.put_b32(instr & immMask | int.pack<u26>(u26.view(imm)));
+		w.at(oldPos);
+	}
+	// Patch an ADR instruction at {pos}: immlo lives in bits 30:29, immhi in bits 23:5.
+	def patch_REL_ADR21(pos: int, imm: i21) -> this {
+		def oldPos = w.pos;
+		def immMask = 0x9F00001F;  // clear bits 30:29 and 23:5
+		def instr = get_b32(pos);
+		w.at(pos);
+		w.put_b32(instr & immMask | int.pack<(u1, u2, u5, u19, u5)>((0, u2.view(imm), 0, u19.view(imm >> 2), 0)));
+		w.at(oldPos);
+	}
+	// Patch a B.cond / CBZ / CBNZ instruction at {pos}: imm19 lives in bits 23:5.
+	def patch_REL_i19(pos: int, imm: i19) -> this {
+		def oldPos = w.pos;
+		def immMask = 0xFF00001F;  // clear bits 23:5
+		def instr = get_b32(pos);
+		w.at(pos);
+		w.put_b32(instr & immMask | int.pack<(u19, u5)>((u19.view(imm), 0)));
 		w.at(oldPos);
 	}
 
@@ -184,85 +203,186 @@ class Arm64Assembler(w: DataWriter) {
 	// -------------------------------------------------------------------------------------------------------------
 
 	def ldrd_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x5C2 << 21) | (int.view(u9.view(imm)) << 12) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x5C2, u9.view(imm), 0, rn.regnum, rt.regnum)));
 	}
 	def ldrq_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x7C2 << 21) | (int.view(u9.view(imm)) << 12) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x7C2, u9.view(imm), 0, rn.regnum, rt.regnum)));
 	}
 	def ldrpostd_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x5C2 << 21) | (int.view(u9.view(imm)) << 12) | (1 << 10) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x5C2, u9.view(imm), 1, rn.regnum, rt.regnum)));
 	}
 	def ldrpostq_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x7C2 << 21) | (int.view(u9.view(imm)) << 12) | (1 << 10) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x7C2, u9.view(imm), 1, rn.regnum, rt.regnum)));
 	}
 	def ldrpred_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x5C2 << 21) | (int.view(u9.view(imm)) << 12) | (3 << 10) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x5C2, u9.view(imm), 3, rn.regnum, rt.regnum)));
 	}
 	def ldrpreq_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x7C2 << 21) | (int.view(u9.view(imm)) << 12) | (3 << 10) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x7C2, u9.view(imm), 3, rn.regnum, rt.regnum)));
 	}
-	// imm must be a multiple of 4 for this variant
-	def ldrunsignedd_r_r_u12(rt: Arm64Gpr, rn: Arm64Gpr, imm: u12) -> this {
-		emit((0x2E5 << 22) | (int.view(imm >> 2) << 10) | (int.view(rn.regnum) << 5) | int.view(rt.regnum));
+	// imm is a byte offset (multiple of 4); the scaled imm12 field reaches 16380, the
+	// largest value a u14 can hold once rounded down to a multiple of 4.
+	def ldrunsignedd_r_r_u12(rt: Arm64Gpr, rn: Arm64Gpr, imm: u14) -> this {
+		emit(int.pack<(u10, u12, u5, u5)>((0x2E5, u12.view(imm >> 2), rn.regnum, rt.regnum)));
 	}
-	// imm but be a multiple of 8 for this variant
-	def ldrunsignedq_r_r_u12(rt: Arm64Gpr, rn: Arm64Gpr, imm: u12) -> this {
-		emit((0x3E5 << 22) | (int.view(imm >> 3) << 10) | (int.view(rn.regnum) << 5) | int.view(rt.regnum));
+	// imm is a byte offset (multiple of 8); the scaled imm12 field reaches 32760, the
+	// largest value a u15 can hold once rounded down to a multiple of 8.
+	def ldrunsignedq_r_r_u12(rt: Arm64Gpr, rn: Arm64Gpr, imm: u15) -> this {
+		emit(int.pack<(u10, u12, u5, u5)>((0x3E5, u12.view(imm >> 3), rn.regnum, rt.regnum)));
 	}
 	// literal loads are += 1 MB from PC. Offset = imm * 4 
 	def ldrliterald_r_i19(rt: Arm64Gpr, imm: i19) -> this {
 		patchKind = Arm64PatchKind.REL_IMM19;
 		patchPos = w.pos;
-		emit((0xC << 24) | (int.view(imm) << 5) | int.view(rt.regnum));
+		emit(int.pack<(u8, u19, u5)>((0x18, u19.view(imm), rt.regnum)));
 	}
 	def ldrliteralq_r_i19(rt: Arm64Gpr, imm: i19) -> this {
 		patchKind = Arm64PatchKind.REL_IMM19;
 		patchPos = w.pos;
-		emit((0x2C << 24) | (int.view(imm) << 5) | int.view(rt.regnum));
+		emit(int.pack<(u8, u19, u5)>((0x58, u19.view(imm), rt.regnum)));
+	}
+	// ADR computes a PC-relative address: rd <- PC + imm, reaching += 1 MB. Unlike the
+	// literal loads above, imm is a signed 21-bit BYTE offset and is not scaled by 4;
+	// it is split in the encoding as immlo (bits 30:29) and immhi (bits 23:5).
+	def adr_r_i21(rd: Arm64Gpr, imm: i21) -> this {
+		patchKind = Arm64PatchKind.REL_ADR21;
+		patchPos = w.pos;
+		emit(int.pack<(u1, u2, u5, u19, u5)>((0, u2.view(imm), 0b10000, u19.view(imm >> 2), rd.regnum)));
 	}
 	// shift == 4 if imm == 1 else 0
 	def ldrd_r_r_r_ex_u1(rt: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, ex: MemRegExtend, imm: u1) -> this {
-		emit((0x5C3 << 21) | (int.view(rm.regnum) << 16) | (int.view(ex.id) << 13) |
-			(int.view(imm) << 12) | (1 << 11) | (int.view(rn.regnum) << 5) | int.view(rt.regnum));
+		emit(int.pack<(u11, u5, u3, u1, u2, u5, u5)>((0x5C3, rm.regnum, ex.id, imm, 0b10, rn.regnum, rt.regnum)));
 	}
 	def ldrq_r_r_r_ex_u1(rt: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, ex: MemRegExtend, imm: u1) -> this {
-		emit((0x7C3 << 21) | (int.view(rm.regnum) << 16) | (int.view(ex.id) << 13) |
-			(int.view(imm) << 12) | (1 << 11) | (int.view(rn.regnum) << 5) | int.view(rt.regnum));
+		emit(int.pack<(u11, u5, u3, u1, u2, u5, u5)>((0x7C3, rm.regnum, ex.id, imm, 0b10, rn.regnum, rt.regnum)));
 	}
 
 	def strd_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x5C0 << 21) | (int.view(u9.view(imm)) << 12) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x5C0, u9.view(imm), 0, rn.regnum, rt.regnum)));
 	}
 	def strq_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x7C0 << 21) | (int.view(u9.view(imm)) << 12) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x7C0, u9.view(imm), 0, rn.regnum, rt.regnum)));
 	}
 	def strpostd_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x5C0 << 21) | (int.view(u9.view(imm)) << 12) | (1 << 10) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x5C0, u9.view(imm), 1, rn.regnum, rt.regnum)));
 	}
 	def strpostq_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x7C0 << 21) | (int.view(u9.view(imm)) << 12) | (1 << 10) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x7C0, u9.view(imm), 1, rn.regnum, rt.regnum)));
 	}
 	def strpred_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x5C0 << 21) | (int.view(u9.view(imm)) << 12) | (3 << 10) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x5C0, u9.view(imm), 3, rn.regnum, rt.regnum)));
 	}
 	def strpreq_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
-		emit((0x7C0 << 21) | (int.view(u9.view(imm)) << 12) | (3 << 10) | int.view(rn.regnum) << 5 | int.view(rt.regnum));
+		emit(int.pack<(u11, u9, u2, u5, u5)>((0x7C0, u9.view(imm), 3, rn.regnum, rt.regnum)));
 	}
-	// imm must be a multiple of 4 for this variant
-	def strunsignedd_r_r_u12(rt: Arm64Gpr, rn: Arm64Gpr, imm: u12) -> this {
-		emit((0x2E4 << 22) | (int.view(imm / 4) << 10) | (int.view(rn.regnum) << 5) | int.view(rt.regnum));
+	// imm is a byte offset (multiple of 4); the scaled imm12 field reaches 16380, the
+	// largest value a u14 can hold once rounded down to a multiple of 4.
+	def strunsignedd_r_r_u12(rt: Arm64Gpr, rn: Arm64Gpr, imm: u14) -> this {
+		emit(int.pack<(u10, u12, u5, u5)>((0x2E4, u12.view(imm >> 2), rn.regnum, rt.regnum)));
 	}
-	// imm must be a multiple of 8 for this variant
-	def strunsignedq_r_r_u12(rt: Arm64Gpr, rn: Arm64Gpr, imm: u12) -> this {
-		emit((0x3E4 << 22) | (int.view(imm / 8) << 10) | (int.view(rn.regnum) << 5) | int.view(rt.regnum));
+	// imm is a byte offset (multiple of 8); the scaled imm12 field reaches 32760, the
+	// largest value a u15 can hold once rounded down to a multiple of 8.
+	def strunsignedq_r_r_u12(rt: Arm64Gpr, rn: Arm64Gpr, imm: u15) -> this {
+		emit(int.pack<(u10, u12, u5, u5)>((0x3E4, u12.view(imm >> 3), rn.regnum, rt.regnum)));
 	}
 	def strd_r_r_r_ex_u1(rt: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, ex: MemRegExtend, imm: u1) -> this {
-		emit((0x5C1 << 21) | (int.view(rm.regnum) << 16) | (int.view(ex.id) << 13) |
-			(int.view(imm) << 12) | (1 << 11) | (int.view(rn.regnum) << 5) | int.view(rt.regnum));
+		emit(int.pack<(u11, u5, u3, u1, u2, u5, u5)>((0x5C1, rm.regnum, ex.id, imm, 0b10, rn.regnum, rt.regnum)));
 	}
 	def strq_r_r_r_ex_u1(rt: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, ex: MemRegExtend, imm: u1) -> this {
-		emit((0x7C1 << 21) | (int.view(rm.regnum) << 16) | (int.view(ex.id) << 13) |
-			(int.view(imm) << 12) | (1 << 11) | (int.view(rn.regnum) << 5) | int.view(rt.regnum));
+		emit(int.pack<(u11, u5, u3, u1, u2, u5, u5)>((0x7C1, rm.regnum, ex.id, imm, 0b10, rn.regnum, rt.regnum)));
+	}
+
+	// Unscaled load/store instructions: [base, #imm9] with no scaling
+	// Encoding: [31:30]=size [29:21]=opc_bits [20:12]=imm9 [11:10]=00 [9:5]=Rn [4:0]=Rt
+	// These are LDUR/STUR variants (unscaled immediate offset, -256..255)
+
+	// load byte unsigned (zero-extend to 32-bit)
+	def ldurb_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_ldst_unscaled(rt, rn, imm, 0x38400000);
+	}
+	// store byte
+	def sturb_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_ldst_unscaled(rt, rn, imm, 0x38000000);
+	}
+	// load halfword unsigned (zero-extend to 32-bit)
+	def ldurh_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_ldst_unscaled(rt, rn, imm, 0x78400000);
+	}
+	// store halfword
+	def sturh_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_ldst_unscaled(rt, rn, imm, 0x78000000);
+	}
+	// load signed byte to 64-bit
+	def ldursb_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_ldst_unscaled(rt, rn, imm, 0x38800000);
+	}
+	// load signed halfword to 64-bit
+	def ldursh_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_ldst_unscaled(rt, rn, imm, 0x78800000);
+	}
+	// load signed word to 64-bit
+	def ldursw_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_ldst_unscaled(rt, rn, imm, 0xB8800000);
+	}
+	// load word (32-bit, zero-extend)
+	def ldur_w_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_ldst_unscaled(rt, rn, imm, 0xB8400000);
+	}
+	// store word (32-bit)
+	def stur_w_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_ldst_unscaled(rt, rn, imm, 0xB8000000);
+	}
+	// load doubleword (64-bit)
+	def ldur_x_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_ldst_unscaled(rt, rn, imm, 0xF8400000);
+	}
+	// store doubleword (64-bit)
+	def stur_x_r_r_i9(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_ldst_unscaled(rt, rn, imm, 0xF8000000);
+	}
+	private def emit_ldst_unscaled(rt: Arm64Gpr, rn: Arm64Gpr, imm: i9, base: int) {
+		emit(base | int.pack<(u9, u2, u5, u5)>((u9.view(imm), 0, rn.regnum, rt.regnum)));
+	}
+
+	// ------- Load/store of SIMD and floating point registers -------------------------------
+	// The scaled forms take a byte offset; the imm12 field reaches 16380 (s, u14) and
+	// 32760 (d, u15), so the immediate types cannot express an unencodable offset.
+	// The unscaled (LDUR/STUR) forms take a signed byte offset in -256..255.
+
+	// load single-precision: LDR St, [Xn, #imm]
+	def fldrs_r_r_u12(rt: Arm64Sfr, rn: Arm64Gpr, imm: u14) -> this {
+		emit(0xBD400000 | int.pack<(u12, u5, u5)>((u12.view(imm >> 2), rn.regnum, rt.regnum)));
+	}
+	// load double-precision: LDR Dt, [Xn, #imm]
+	def fldrd_r_r_u12(rt: Arm64Sfr, rn: Arm64Gpr, imm: u15) -> this {
+		emit(0xFD400000 | int.pack<(u12, u5, u5)>((u12.view(imm >> 3), rn.regnum, rt.regnum)));
+	}
+	// store single-precision: STR St, [Xn, #imm]
+	def fstrs_r_r_u12(rt: Arm64Sfr, rn: Arm64Gpr, imm: u14) -> this {
+		emit(0xBD000000 | int.pack<(u12, u5, u5)>((u12.view(imm >> 2), rn.regnum, rt.regnum)));
+	}
+	// store double-precision: STR Dt, [Xn, #imm]
+	def fstrd_r_r_u12(rt: Arm64Sfr, rn: Arm64Gpr, imm: u15) -> this {
+		emit(0xFD000000 | int.pack<(u12, u5, u5)>((u12.view(imm >> 3), rn.regnum, rt.regnum)));
+	}
+	// load single-precision, unscaled: LDUR St, [Xn, #imm]
+	def fldurs_r_r_i9(rt: Arm64Sfr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_fldst_unscaled(rt, rn, imm, 0xBC400000);
+	}
+	// load double-precision, unscaled: LDUR Dt, [Xn, #imm]
+	def fldurd_r_r_i9(rt: Arm64Sfr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_fldst_unscaled(rt, rn, imm, 0xFC400000);
+	}
+	// store single-precision, unscaled: STUR St, [Xn, #imm]
+	def fsturs_r_r_i9(rt: Arm64Sfr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_fldst_unscaled(rt, rn, imm, 0xBC000000);
+	}
+	// store double-precision, unscaled: STUR Dt, [Xn, #imm]
+	def fsturd_r_r_i9(rt: Arm64Sfr, rn: Arm64Gpr, imm: i9) -> this {
+		emit_fldst_unscaled(rt, rn, imm, 0xFC000000);
+	}
+	private def emit_fldst_unscaled(rt: Arm64Sfr, rn: Arm64Gpr, imm: i9, base: int) {
+		emit(base | int.pack<(u9, u2, u5, u5)>((u9.view(imm), 0, rn.regnum, rt.regnum)));
 	}
 
 	// ------- Data processing instructions have 3 addressing modes -----------
@@ -275,12 +395,12 @@ class Arm64Assembler(w: DataWriter) {
 	def movkd_r_u16_u1(rd: Arm64Gpr, imm: u16, lsl: u1) -> this {
 		patchKind = Arm64PatchKind.ABS_IMM16;
 		patchPos = w.pos;
-		emit((0xE5 << 23) | (int.view(lsl) << 21) | (int.view(u16.view(imm)) << 5) | int.view(rd.regnum));
+		emit(int.pack<(u9, u2, u16, u5)>((0xE5, lsl, imm, rd.regnum)));
 	}
 	def movkq_r_i16_u2(rd: Arm64Gpr, imm: i16, lsl: u2) -> this {
 		patchKind = Arm64PatchKind.ABS_IMM16;
 		patchPos = w.pos;
-		emit((0x1E5 << 23) | (int.view(lsl) << 21) | (int.view(u16.view(imm)) << 5) | int.view(rd.regnum));
+		emit(int.pack<(u9, u2, u16, u5)>((0x1E5, lsl, u16.view(imm), rd.regnum)));
 	}
 
 	def movd_r_u16(rd: Arm64Gpr, imm: u16) -> this {
@@ -380,9 +500,8 @@ class Arm64Assembler(w: DataWriter) {
 		emit_r_r_u12_u1(rd, rn, imm, 0, 0x24);
 	}
 	def andq_r_r_i13(rd: Arm64Gpr, rn: Arm64Gpr, imm: i13) -> this {
-		def N = u1.view(imm >> 12);
-		def immTrunc = u12.view(imm & (1 << 12));
-		emit_r_r_u12_u1(rd, rn, immTrunc, N, 0x124);
+		def t = u13.unpack<(u1, u12)>(u13.view(imm));
+		emit_r_r_u12_u1(rd, rn, t.1, t.0, 0x124);
 	}
 	def andd_r_r_r_sh_u5(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, sh: RegShift, imm: u5) -> this {
 		emit_r_r_r_sh_u5(rd, rn, rm, sh, imm, 0x0A);
@@ -395,9 +514,8 @@ class Arm64Assembler(w: DataWriter) {
 		emit_r_r_u12_u1(rd, rn, imm, 0, 0xA4);
 	}
 	def eorq_r_r_i13(rd: Arm64Gpr, rn: Arm64Gpr, imm: i13) -> this {
-		def N = u1.view(imm >> 12);
-		def immTrunc = u12.view(imm & (i13.view(1) << 12));
-		emit_r_r_u12_u1(rd, rn, immTrunc, N, 0x1A4);
+		def t = u13.unpack<(u1, u12)>(u13.view(imm));
+		emit_r_r_u12_u1(rd, rn, t.1, t.0, 0x1A4);
 	}
 	def eord_r_r_r_sh_u5(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, sh: RegShift, imm: u5) -> this {
 		emit_r_r_r_sh_u5(rd, rn, rm, sh, imm, 0x4A);
@@ -410,9 +528,8 @@ class Arm64Assembler(w: DataWriter) {
 		emit_r_r_u12_u1(rd, rn, imm, 0, 0x64);
 	}
 	def orrq_r_r_i13(rd: Arm64Gpr, rn: Arm64Gpr, imm: i13) -> this {
-		def N = u1.view(imm >> 12);
-		def immTrunc = u12.view(imm & (i13.view(1) << 12));
-		emit_r_r_u12_u1(rd, rn, immTrunc, N, 0x164);
+		def t = u13.unpack<(u1, u12)>(u13.view(imm));
+		emit_r_r_u12_u1(rd, rn, t.1, t.0, 0x164);
 	}
 	def orrd_r_r_r_sh_u5(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, sh: RegShift, imm: u5) -> this {
 		emit_r_r_r_sh_u5(rd, rn, rm, sh, imm, 0x2A);
@@ -425,9 +542,8 @@ class Arm64Assembler(w: DataWriter) {
 		emit_r_r_u12_u1(ones, rn, imm, 0, 0xE8);
 	}
 	def tstq_r_i13(rn: Arm64Gpr, imm: i13) -> this {
-		def N = u1.view(imm >> 12);
-		def immTrunc = u12.view(imm & (i13.view(1) << 12));
-		emit_r_r_u12_u1(ones, rn, immTrunc, N, 0x1E8);
+		def t = u13.unpack<(u1, u12)>(u13.view(imm));
+		emit_r_r_u12_u1(ones, rn, t.1, t.0, 0x1E8);
 	}
 	def tstd_r_r_sh_u5(rn: Arm64Gpr, rm: Arm64Gpr, sh: RegShift, imm: u5) -> this {
 		emit_r_r_r_sh_u5(ones, rn, rm, sh, imm, 0x6A);
@@ -436,14 +552,22 @@ class Arm64Assembler(w: DataWriter) {
 		emit_r_r_r_sh_u6(ones, rn, rm, sh, imm, 0xEA);
 	}
 
+	// ASR Wd, Wn, #shift = SBFM Wd, Wn, #shift, #31
 	def asrd_r_r_u5(rd: Arm64Gpr, rn: Arm64Gpr, imm: u5) -> this {
-		emit_r_r_u12_u1(ones, rn, imm, 0, 0x26);
+		emit_r_r_u12_u1(rd, rn, u12.pack<(u6, u6)>((imm, 31)), 0, 0x26);
 	}
+	// ASR Xd, Xn, #shift = SBFM Xd, Xn, #shift, #63
 	def asrq_r_r_u6(rd: Arm64Gpr, rn: Arm64Gpr, imm: u6) -> this {
-		def N = u1.view(imm >> 12);
-		def immTrunc = u12.view(imm & (i13.view(1) << 12));
-		emit_r_r_u12_u1(ones, rn, immTrunc, N, 0x126);
-	}	
+		emit_r_r_u12_u1(rd, rn, u12.pack<(u6, u6)>((imm, 63)), 1, 0x126);
+	}
+	// LSR Wd, Wn, #shift = UBFM Wd, Wn, #shift, #31
+	def lsrd_r_r_u5(rd: Arm64Gpr, rn: Arm64Gpr, imm: u5) -> this {
+		emit_r_r_u12_u1(rd, rn, u12.pack<(u6, u6)>((imm, 31)), 0, 0xA6);
+	}
+	// LSR Xd, Xn, #shift = UBFM Xd, Xn, #shift, #63
+	def lsrq_r_r_u6(rd: Arm64Gpr, rn: Arm64Gpr, imm: u6) -> this {
+		emit_r_r_u12_u1(rd, rn, u12.pack<(u6, u6)>((imm, 63)), 1, 0x1A6);
+	}
 
 	def udivd_r_r_r(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr) -> this {
 		emit_r_r_r_sh_u6(rd, rn, rm, RegShift.NONE, 0x2, 0x1A);
@@ -466,71 +590,110 @@ class Arm64Assembler(w: DataWriter) {
 		emit_r_r_r_sh_u6(rd, rn, rm, RegShift.LSL, 0x1F, 0x9B);
 	}
 
+	// Variable shifts (Data Processing - 2 source)
+	// LSLV Rd, Rn, Rm: bits[15:10] = 001000 = 0x8
+	def lslvd_r_r_r(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr) -> this {
+		emit_r_r_r_sh_u6(rd, rn, rm, RegShift.NONE, 0x8, 0x1A);
+	}
+	def lslvq_r_r_r(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr) -> this {
+		emit_r_r_r_sh_u6(rd, rn, rm, RegShift.NONE, 0x8, 0x9A);
+	}
+	// LSRV Rd, Rn, Rm: bits[15:10] = 001001 = 0x9
+	def lsrvd_r_r_r(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr) -> this {
+		emit_r_r_r_sh_u6(rd, rn, rm, RegShift.NONE, 0x9, 0x1A);
+	}
+	def lsrvq_r_r_r(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr) -> this {
+		emit_r_r_r_sh_u6(rd, rn, rm, RegShift.NONE, 0x9, 0x9A);
+	}
+	// ASRV Rd, Rn, Rm: bits[15:10] = 001010 = 0xA
+	def asrvd_r_r_r(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr) -> this {
+		emit_r_r_r_sh_u6(rd, rn, rm, RegShift.NONE, 0xA, 0x1A);
+	}
+	def asrvq_r_r_r(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr) -> this {
+		emit_r_r_r_sh_u6(rd, rn, rm, RegShift.NONE, 0xA, 0x9A);
+	}
+	// MSUB Rd, Rn, Rm, Ra = Ra - Rn*Rm (Data Processing - 3 source)
+	// Ra encoded in imm bits[14:10] with o0=1 (bit 15): imm = 0x20 | Ra.regnum
+	def msubd_r_r_r_r(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, ra: Arm64Gpr) -> this {
+		emit_r_r_r_sh_u6(rd, rn, rm, RegShift.LSL, u6.pack<(u1, u5)>((1, ra.regnum)), 0x1B);
+	}
+	def msubq_r_r_r_r(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, ra: Arm64Gpr) -> this {
+		emit_r_r_r_sh_u6(rd, rn, rm, RegShift.LSL, u6.pack<(u1, u5)>((1, ra.regnum)), 0x9B);
+	}
+	// NEG Rd, Rn = SUB Rd, XZR, Rn
+	def negd_r_r(rd: Arm64Gpr, rn: Arm64Gpr) -> this {
+		emit_r_r_r_sh_u5(rd, ones, rn, RegShift.LSL, 0, 0x4B);
+	}
+	def negq_r_r(rd: Arm64Gpr, rn: Arm64Gpr) -> this {
+		emit_r_r_r_sh_u6(rd, ones, rn, RegShift.LSL, 0, 0xCB);
+	}
+	// CSET Rd, cond = CSINC Rd, XZR, XZR, ~cond
+	def csetd_r_cond(rd: Arm64Gpr, cond: Arm64Cond) -> this {
+		emit(int.pack<(u16, u4, u7, u5)>((0x1A9F, u4.view(cond.negate.index), 0x3F, rd.regnum)));
+	}
+	def csetq_r_cond(rd: Arm64Gpr, cond: Arm64Cond) -> this {
+		emit(int.pack<(u16, u4, u7, u5)>((0x9A9F, u4.view(cond.negate.index), 0x3F, rd.regnum)));
+	}
+
 	// --------------------Branch instructions ---------------------------------
 
 	// branch unconditionally PC-relative to PC + imm * 4
 	def b_i26(imm: i26) -> this {
 		patchKind = Arm64PatchKind.REL_IMM26;
 		patchPos = w.pos;
-		emit((0b000101 << 26) | int.view(u26.view(imm)));
+		emit(int.pack<(u6, u26)>((0b000101, u26.view(imm))));
 	}
 	// branch with link PC-relative. Set X30 to PC + 4
 	def bl_i26(imm: i26) -> this {
 		patchKind = Arm64PatchKind.REL_IMM26;
 		patchPos = w.pos;
-		emit((0b100101 << 26) | int.view(u26.view(imm)));
+		emit(int.pack<(u6, u26)>((0b100101, u26.view(imm))));
 	}
 	// conditional branch (B.<cond> label)
 	// imm is signed 19-bit PC-relative offset in words
 	def b_cond_i19(cond: Arm64Cond, imm: i19) -> this {
 		patchKind = Arm64PatchKind.REL_IMM19;
 		patchPos = w.pos;
-		emit((0b0101010 << 25) | (int.view(u19.view(imm)) << 5) | (cond.index & 0xF));
+		emit(int.pack<(u8, u19, u1, u4)>((0b01010100, u19.view(imm), 0, u4.view(cond.index))));
 	}
 	// compare and branch if zero
 	// imm is signed 19-bit, in words
 	def cbzd_r_i19(rt: Arm64Gpr, imm: i19) -> this {
 		patchKind = Arm64PatchKind.REL_IMM19;
 		patchPos = w.pos;
-		emit((0 << 31) | (0b0110100 << 24) | (int.view(u19.view(imm)) << 5) | int.view(rt.regnum));
+		emit(int.pack<(u1, u7, u19, u5)>((0, 0b0110100, u19.view(imm), rt.regnum)));
 	}
 	// compare and branch if zero
 	// imm is signed 19-bit, in words
 	def cbzq_r_i19(rt: Arm64Gpr, imm: i19) -> this {
 		patchKind = Arm64PatchKind.REL_IMM19;
 		patchPos = w.pos;
-		emit((1 << 31) | (0b0110100 << 24) | (int.view(u19.view(imm)) << 5) | int.view(rt.regnum));
+		emit(int.pack<(u1, u7, u19, u5)>((1, 0b0110100, u19.view(imm), rt.regnum)));
 	}
 	// compare and branch if nonzero
 	def cbnzd_r_i19(rt: Arm64Gpr, imm: i19) -> this {
 		patchKind = Arm64PatchKind.REL_IMM19;
 		patchPos = w.pos;
-		emit((0 << 31) | (0b0110101 << 24) | (int.view(u19.view(imm)) << 5) | int.view(rt.regnum));
+		emit(int.pack<(u1, u7, u19, u5)>((0, 0b0110101, u19.view(imm), rt.regnum)));
 	}
 	// compare and branch if nonzero
 	def cbnzq_r_i19(rt: Arm64Gpr, imm: i19) -> this {
 		patchKind = Arm64PatchKind.REL_IMM19;
 		patchPos = w.pos;
-		emit((1 << 31) | (0b0110101 << 24) | (int.view(u19.view(imm)) << 5) | int.view(rt.regnum));
+		emit(int.pack<(u1, u7, u19, u5)>((1, 0b0110101, u19.view(imm), rt.regnum)));
 	}
 	// test bit and branch if zero
 	// imm is signed 14-bit in words, bit is a u6 (0–63)
 	def tbz_r_u6_i14(rt: Arm64Gpr, bit: u6, imm: i14) -> this {
 		patchKind = Arm64PatchKind.REL_IMM19;
 		patchPos = w.pos;
-		def b5 = (bit >> 5) & 1;
-		def b40 = bit & 0x1F;
-		emit((0b0110110110 << 22) | (b5 << 31) | (int.view(u14.view(imm)) << 5)
-			| (b40 << 19) | int.view(rt.regnum));
+		emit(int.pack<(u1, u7, u5, u14, u5)>((u1.view(bit >> 5), 0b0110110, u5.view(bit), u14.view(imm), rt.regnum)));
 	}
 	// test bit and branch if nonzero
 	def tbnz_r_u6_i14(rt: Arm64Gpr, bit: u6, imm: i14) -> this {
 		patchKind = Arm64PatchKind.REL_IMM19;
 		patchPos = w.pos;
-		def b5 = (bit >> 5) & 1;
-		def b40 = bit & 0x1F;
-		emit((0b0110110111 << 22) | (b5 << 31) | (int.view(u14.view(imm)) << 5)
-			| (b40 << 19) | int.view(rt.regnum));
+		emit(int.pack<(u1, u7, u5, u14, u5)>((u1.view(bit >> 5), 0b0110111, u5.view(bit), u14.view(imm), rt.regnum)));
 	}
 	// register indirect branches
 	def br(rn: Arm64Gpr) -> this {
@@ -546,32 +709,296 @@ class Arm64Assembler(w: DataWriter) {
 		emit(0xD65F0000 | (int.view(Arm64Regs.R30.regnum) << 5));
 	}
 
+	// --------- Scalar FP: 1-source (fabs, fneg, fsqrt, fmov, fcvt) ----------
+	// Encoding: Floating-point data-processing (1 source)
+	//   31-29: 000, 28-24: 11110, 23-22: type, 21: 1,
+	//   20-17: 0000, 16-15: opc, 14-10: 10000, 9-5: Rn, 4-0: Rd
+	// type: 00=single(s), 01=double(d)
+	// opc (bits 16:15): 00=fmov, 01=fabs, 10=fneg, 11=fsqrt
+	// For fcvt: bit 17=1, bits 16:15 = destination type
+	//   s→d: base 0x1E22C000   d→s: base 0x1E624000
+	// -----------------------------------------------------------------------
+
+	def fabss_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E20C000); // fabs single, opc=01
+	}
+	def fabsd_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E60C000); // fabs double, opc=01
+	}
+	def fnegs_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E214000); // fneg single, opc=10
+	}
+	def fnegd_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E614000); // fneg double, opc=10
+	}
+	def fsqrts_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E21C000); // fsqrt single, opc=11
+	}
+	def fsqrtd_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E61C000); // fsqrt double, opc=11
+	}
+	def fmovs_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E204000); // fmov single, opc=00
+	}
+	def fmovd_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E604000); // fmov double, opc=00
+	}
+	def frintns_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E244000); // frintn single (round to nearest, ties to even)
+	}
+	def frintnd_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E644000); // frintn double
+	}
+	def frintps_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E24C000); // frintp single (round toward +inf, ceil)
+	}
+	def frintpd_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E64C000); // frintp double
+	}
+	def frintms_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E254000); // frintm single (round toward -inf, floor)
+	}
+	def frintmd_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E654000); // frintm double
+	}
+	// fcvtds: result is double (d), source is single (s)
+	def fcvtds_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E22C000); // fcvt d<-s
+	}
+	// fcvtsd: result is single (s), source is double (d)
+	def fcvtsd_r_r(rd: Arm64Sfr, rn: Arm64Sfr) -> this {
+		emit_fp1_r_r(rd, rn, 0x1E624000); // fcvt s<-d
+	}
+
+	// --------- Scalar FP: comparisons (fcmp) ---------------------------------
+	// Encoding: 000 11110 type 1 Rm 001000 Rn 0 opc
+	//   bits 15-10: 001000 (= 0x2000), bits 4-0: opcode
+	//   opc: 00000=register compare, 01000=compare with #0.0
+	// -------------------------------------------------------------------------
+
+	def fcmps_r_r(rn: Arm64Sfr, rm: Arm64Sfr) -> this {
+		emit(0x1E202000 | int.pack<(u5, u6, u5, u5)>((rm.regnum, 0, rn.regnum, 0)));
+	}
+	def fcmpd_r_r(rn: Arm64Sfr, rm: Arm64Sfr) -> this {
+		emit(0x1E602000 | int.pack<(u5, u6, u5, u5)>((rm.regnum, 0, rn.regnum, 0)));
+	}
+	def fcmps_r_zero(rn: Arm64Sfr) -> this {
+		emit(0x1E202008 | (int.view(rn.regnum) << 5));
+	}
+	def fcmpd_r_zero(rn: Arm64Sfr) -> this {
+		emit(0x1E602008 | (int.view(rn.regnum) << 5));
+	}
+
+	// ------------- FP <-> GPR moves (FMOV between register files) -----------
+	// FMOV Sd, Wn: move 32-bit GPR to single-precision FP register
+	// Encoding: 0 00 11110 00 1 00 111 000000 Rn Rd
+	def fmovs_from_gpr(rd: Arm64Sfr, rn: Arm64Gpr) -> this {
+		emit(0x1E270000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// FMOV Dd, Xn: move 64-bit GPR to double-precision FP register
+	// Encoding: 1 00 11110 01 1 00 111 000000 Rn Rd
+	def fmovd_from_gpr(rd: Arm64Sfr, rn: Arm64Gpr) -> this {
+		emit(0x9E670000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// FMOV Wn, Sd: move single-precision FP to 32-bit GPR
+	// Encoding: 0 00 11110 00 1 00 110 000000 Rn Rd
+	def fmovs_to_gpr(rd: Arm64Gpr, rn: Arm64Sfr) -> this {
+		emit(0x1E260000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// FMOV Xn, Dd: move double-precision FP to 64-bit GPR
+	// Encoding: 1 00 11110 01 1 00 110 000000 Rn Rd
+	def fmovd_to_gpr(rd: Arm64Gpr, rn: Arm64Sfr) -> this {
+		emit(0x9E660000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+
+	// ------------- Float-to-integer conversions (FCVTZS/FCVTZU) --------------
+	// FCVTZS Wd, Sn: float32 -> signed int32, truncate toward zero
+	// Encoding: 0 00 11110 00 1 11 000 000000 Rn Rd
+	def fcvtzs_ws(rd: Arm64Gpr, rn: Arm64Sfr) -> this {
+		emit(0x1E380000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// FCVTZS Xd, Sn: float32 -> signed int64, truncate toward zero
+	// Encoding: 1 00 11110 00 1 11 000 000000 Rn Rd
+	def fcvtzs_xs(rd: Arm64Gpr, rn: Arm64Sfr) -> this {
+		emit(0x9E380000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// FCVTZS Wd, Dn: float64 -> signed int32, truncate toward zero
+	// Encoding: 0 00 11110 01 1 11 000 000000 Rn Rd
+	def fcvtzs_wd(rd: Arm64Gpr, rn: Arm64Sfr) -> this {
+		emit(0x1E780000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// FCVTZS Xd, Dn: float64 -> signed int64, truncate toward zero
+	// Encoding: 1 00 11110 01 1 11 000 000000 Rn Rd
+	def fcvtzs_xd(rd: Arm64Gpr, rn: Arm64Sfr) -> this {
+		emit(0x9E780000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// FCVTZU Wd, Sn: float32 -> unsigned int32, truncate toward zero
+	// Encoding: 0 00 11110 00 1 11 001 000000 Rn Rd
+	def fcvtzu_ws(rd: Arm64Gpr, rn: Arm64Sfr) -> this {
+		emit(0x1E390000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// FCVTZU Xd, Sn: float32 -> unsigned int64, truncate toward zero
+	// Encoding: 1 00 11110 00 1 11 001 000000 Rn Rd
+	def fcvtzu_xs(rd: Arm64Gpr, rn: Arm64Sfr) -> this {
+		emit(0x9E390000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// FCVTZU Wd, Dn: float64 -> unsigned int32, truncate toward zero
+	// Encoding: 0 00 11110 01 1 11 001 000000 Rn Rd
+	def fcvtzu_wd(rd: Arm64Gpr, rn: Arm64Sfr) -> this {
+		emit(0x1E790000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// FCVTZU Xd, Dn: float64 -> unsigned int64, truncate toward zero
+	// Encoding: 1 00 11110 01 1 11 001 000000 Rn Rd
+	def fcvtzu_xd(rd: Arm64Gpr, rn: Arm64Sfr) -> this {
+		emit(0x9E790000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+
+	// ------------- Integer-to-float conversions (SCVTF/UCVTF) ---------------
+	// SCVTF Sd, Wn: signed int32 -> float32
+	// Encoding: 0 00 11110 00 1 00 010 000000 Rn Rd
+	def scvtf_sw(rd: Arm64Sfr, rn: Arm64Gpr) -> this {
+		emit(0x1E220000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// SCVTF Dd, Wn: signed int32 -> float64
+	// Encoding: 0 00 11110 01 1 00 010 000000 Rn Rd
+	def scvtf_dw(rd: Arm64Sfr, rn: Arm64Gpr) -> this {
+		emit(0x1E620000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// SCVTF Sd, Xn: signed int64 -> float32
+	// Encoding: 1 00 11110 00 1 00 010 000000 Rn Rd
+	def scvtf_sx(rd: Arm64Sfr, rn: Arm64Gpr) -> this {
+		emit(0x9E220000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// SCVTF Dd, Xn: signed int64 -> float64
+	// Encoding: 1 00 11110 01 1 00 010 000000 Rn Rd
+	def scvtf_dx(rd: Arm64Sfr, rn: Arm64Gpr) -> this {
+		emit(0x9E620000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// UCVTF Sd, Wn: unsigned int32 -> float32
+	// Encoding: 0 00 11110 00 1 00 011 000000 Rn Rd
+	def ucvtf_sw(rd: Arm64Sfr, rn: Arm64Gpr) -> this {
+		emit(0x1E230000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// UCVTF Dd, Wn: unsigned int32 -> float64
+	// Encoding: 0 00 11110 01 1 00 011 000000 Rn Rd
+	def ucvtf_dw(rd: Arm64Sfr, rn: Arm64Gpr) -> this {
+		emit(0x1E630000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// UCVTF Sd, Xn: unsigned int64 -> float32
+	// Encoding: 1 00 11110 00 1 00 011 000000 Rn Rd
+	def ucvtf_sx(rd: Arm64Sfr, rn: Arm64Gpr) -> this {
+		emit(0x9E230000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	// UCVTF Dd, Xn: unsigned int64 -> float64
+	// Encoding: 1 00 11110 01 1 00 011 000000 Rn Rd
+	def ucvtf_dx(rd: Arm64Sfr, rn: Arm64Gpr) -> this {
+		emit(0x9E630000 | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+
+	// ------------- Scalar floating-point arithmetic instructions -------------
+	// Encoding: Floating-point data-processing (2 source)
+	//   31-29: 000, 28-24: 11110, 23-22: type, 21: 1, 20-16: Rm,
+	//   15-12: opc, 11-10: 10, 9-5: Rn, 4-0: Rd
+	// type: 00=single(s), 01=double(d)
+	// opc:  0000=fmul, 0001=fdiv, 0010=fadd, 0011=fsub
+	// Base constants: single=0x1E200800, double=0x1E600800
+	// -----------------------------------------------------------------------
+
+	def fadds_r_r_r(rd: Arm64Sfr, rn: Arm64Sfr, rm: Arm64Sfr) -> this {
+		emit_fp_r_r_r(rd, rn, rm, 0x1E202800); // fadd single, opc=0010
+	}
+	def faddd_r_r_r(rd: Arm64Sfr, rn: Arm64Sfr, rm: Arm64Sfr) -> this {
+		emit_fp_r_r_r(rd, rn, rm, 0x1E602800); // fadd double, opc=0010
+	}
+	def fsubs_r_r_r(rd: Arm64Sfr, rn: Arm64Sfr, rm: Arm64Sfr) -> this {
+		emit_fp_r_r_r(rd, rn, rm, 0x1E203800); // fsub single, opc=0011
+	}
+	def fsubd_r_r_r(rd: Arm64Sfr, rn: Arm64Sfr, rm: Arm64Sfr) -> this {
+		emit_fp_r_r_r(rd, rn, rm, 0x1E603800); // fsub double, opc=0011
+	}
+	def fmuls_r_r_r(rd: Arm64Sfr, rn: Arm64Sfr, rm: Arm64Sfr) -> this {
+		emit_fp_r_r_r(rd, rn, rm, 0x1E200800); // fmul single, opc=0000
+	}
+	def fmuld_r_r_r(rd: Arm64Sfr, rn: Arm64Sfr, rm: Arm64Sfr) -> this {
+		emit_fp_r_r_r(rd, rn, rm, 0x1E600800); // fmul double, opc=0000
+	}
+	def fdivs_r_r_r(rd: Arm64Sfr, rn: Arm64Sfr, rm: Arm64Sfr) -> this {
+		emit_fp_r_r_r(rd, rn, rm, 0x1E201800); // fdiv single, opc=0001
+	}
+	def fdivd_r_r_r(rd: Arm64Sfr, rn: Arm64Sfr, rm: Arm64Sfr) -> this {
+		emit_fp_r_r_r(rd, rn, rm, 0x1E601800); // fdiv double, opc=0001
+	}
+
 	// ------------- Helper functions for emitting addressing modes  -----------
 
 	private def emit_r_u16(rd: Arm64Gpr, imm: u16, code: u9) {
-		emit((int.view(code) << 23) | (int.view(imm) << 5) | int.view(rd.regnum));	
+		emit(int.pack<(u9, u2, u16, u5)>((code, 0, imm, rd.regnum)));
 	}
 	// unfortunately, sometimes opcodes are u9
 	private def emit_r_r_u12_u1(rd: Arm64Gpr, rn: Arm64Gpr, imm: u12, lsl12: u1, code: u9) {
-		emit((int.view(code) << 23) | (int.view(lsl12) << 22) | (int.view(u12.view(imm)) << 10)
-			| (int.view(rn.regnum) << 5) | rd.regnum);
+		emit(int.pack<(u9, u1, u12, u5, u5)>((code, lsl12, imm, rn.regnum, rd.regnum)));
 	}
 	private def emit_r_r_r_sh_u5(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, sh: RegShift, 
 		imm: u5, code: u8) {
-		emit((int.view(code) << 24) | (int.view(sh.tag) << 22) | (int.view(rm.regnum) << 16)
-			| (int.view(imm) << 10) | (int.view(rn.regnum) << 5) | rd.regnum);
+		emit(int.pack<(u8, RegShift, u1, u5, u6, u5, u5)>((code, sh, 0, rm.regnum, imm, rn.regnum, rd.regnum)));
 	}
 	private def emit_r_r_r_sh_u6(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, sh: RegShift, 
 		imm: u6, code: u8) {
-		emit((int.view(code) << 24) | (int.view(sh.tag) << 22) | (int.view(rm.regnum) << 16)
-			| (int.view(imm) << 10) | (int.view(rn.regnum) << 5) | rd.regnum);
+		emit(int.pack<(u8, RegShift, u1, u5, u6, u5, u5)>((code, sh, 0, rm.regnum, imm, rn.regnum, rd.regnum)));
 	}
 	private def emit_r_r_r_ex_u3(rd: Arm64Gpr, rn: Arm64Gpr, rm: Arm64Gpr, ex: DataRegExtend,
 		imm: u3, code: u8) {
-		emit((int.view(code) << 24) | (int.view(imm) << 10) | (1 << 21) | (int.view(rm.regnum) << 16) |
-			(int.view(ex.tag) << 13) | (int.view(rn.regnum) << 5) | rd.regnum);
+		emit(int.pack<(u8, u2, u1, u5, DataRegExtend, u3, u5, u5)>((code, 0, 1, rm.regnum, ex, imm, rn.regnum, rd.regnum)));
+	}
+	private def emit_fp1_r_r(rd: Arm64Sfr, rn: Arm64Sfr, base: int) {
+		emit(base | int.pack<(u5, u5)>((rn.regnum, rd.regnum)));
+	}
+	private def emit_fp_r_r_r(rd: Arm64Sfr, rn: Arm64Sfr, rm: Arm64Sfr, base: int) {
+		emit(base | int.pack<(u5, u6, u5, u5)>((rm.regnum, 0, rn.regnum, rd.regnum)));
 	}
 	private def emit(val: int) {
 		w.put_b32(val);
+	}
+
+	// ------------- Load-exclusive / Store-exclusive (atomics) ----------------
+	// LDXRB Wt, [Xn]: 8-bit load exclusive
+	def ldxrb_r_r(rt: Arm64Gpr, rn: Arm64Gpr) -> this {
+		emit(0x085F7C00 | int.pack<(u5, u5)>((rn.regnum, rt.regnum)));
+	}
+	// LDXRH Wt, [Xn]: 16-bit load exclusive
+	def ldxrh_r_r(rt: Arm64Gpr, rn: Arm64Gpr) -> this {
+		emit(0x485F7C00 | int.pack<(u5, u5)>((rn.regnum, rt.regnum)));
+	}
+	// LDXR Wt, [Xn]: 32-bit load exclusive
+	def ldxrd_r_r(rt: Arm64Gpr, rn: Arm64Gpr) -> this {
+		emit(0x885F7C00 | int.pack<(u5, u5)>((rn.regnum, rt.regnum)));
+	}
+	// LDXR Xt, [Xn]: 64-bit load exclusive
+	def ldxrq_r_r(rt: Arm64Gpr, rn: Arm64Gpr) -> this {
+		emit(0xC85F7C00 | int.pack<(u5, u5)>((rn.regnum, rt.regnum)));
+	}
+	// STXRB Ws, Wt, [Xn]: 8-bit store exclusive (Ws=status: 0=success, 1=fail)
+	def stxrb_r_r_r(rs: Arm64Gpr, rt: Arm64Gpr, rn: Arm64Gpr) -> this {
+		emit(0x08007C00 | int.pack<(u5, u6, u5, u5)>((rs.regnum, 0, rn.regnum, rt.regnum)));
+	}
+	// STXRH Ws, Wt, [Xn]: 16-bit store exclusive
+	def stxrh_r_r_r(rs: Arm64Gpr, rt: Arm64Gpr, rn: Arm64Gpr) -> this {
+		emit(0x48007C00 | int.pack<(u5, u6, u5, u5)>((rs.regnum, 0, rn.regnum, rt.regnum)));
+	}
+	// STXR Ws, Wt, [Xn]: 32-bit store exclusive
+	def stxrd_r_r_r(rs: Arm64Gpr, rt: Arm64Gpr, rn: Arm64Gpr) -> this {
+		emit(0x88007C00 | int.pack<(u5, u6, u5, u5)>((rs.regnum, 0, rn.regnum, rt.regnum)));
+	}
+	// STXR Ws, Xt, [Xn]: 64-bit store exclusive
+	def stxrq_r_r_r(rs: Arm64Gpr, rt: Arm64Gpr, rn: Arm64Gpr) -> this {
+		emit(0xC8007C00 | int.pack<(u5, u6, u5, u5)>((rs.regnum, 0, rn.regnum, rt.regnum)));
+	}
+	// CLREX: clear exclusive monitor (CRm=0xF is the default)
+	def clrex() -> this {
+		emit(0xD5033F5F);
+	}
+	// DMB ISH: full data memory barrier, inner shareable domain
+	def dmb_ish() -> this {
+		emit(0xD5033BBF);
 	}
 }

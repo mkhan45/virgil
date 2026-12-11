@@ -200,6 +200,37 @@ class FunctionWrappers {
 		}
 		return um;
 	}
+	// Compare two functions, unwrapping constants and unmapping others (not inside mappers/unmappers).
+	def opEqual(b: SsaBuilder, inMethod: IrMethod, t: Type, x: SsaInstr, y: SsaInstr) -> SsaInstr {
+		if ((inMethod.flags & IrUtil.M_MAP_UNMAP) != IrUtil.NO_FLAGS) return b.opEqual(t, x, y);
+		if (CLOptions.PRINT_WRAP.get()) {
+			printWrap().puts("normalizing function comparison").outln();
+			SsaPrinter.new().printInstrLn(x).printInstrLn(y).buf.outln();
+		}
+		var xconst = SsaConst.?(x), yconst = SsaConst.?(y);
+		if (xconst) x = unwrapConst(b, x);
+		if (yconst) y = unwrapConst(b, y);
+		var xnull = xconst && SsaConst.!(x).val == null, ynull = yconst && SsaConst.!(y).val == null;
+		if ((xconst && yconst) || xnull || ynull) return b.opEqual(t, x, y);
+		var unmapper = getUnmapper(t);
+		if (unmapper == null) return b.opEqual(t, x, y); // no wrappers exist for this type
+		if (!xconst) x = b.addApply(null, Opcode.CallMethod(unmapper).op(), [b.graph.nullReceiver(), x]);
+		if (!yconst) y = b.addApply(null, Opcode.CallMethod(unmapper).op(), [b.graph.nullReceiver(), y]);
+		return b.opEqualOf(Opcode.RefEq(AnyFunction.TYPE).op(), x, y);
+	}
+	private def unwrapConst(b: SsaBuilder, x: SsaInstr) -> SsaInstr {
+		var val = SsaConst.!(x).val;
+		if (!FuncVal.?(val)) return x;
+		var spec = FuncVal.!(val).memberRef;
+		if (!spec.asMethod().flags.M_WRAPPER) return x;
+		var wrappee = spec;
+		while (wrappeeForWrapper.has(wrappee)) wrappee = wrappeeForWrapper[wrappee];
+		if (CLOptions.PRINT_WRAP.get()) {
+			printWrap().put3("substituting wrappee %q{%d/%d}", wrappee.render, wrappee.asMethod().index, wrappee.asMethod().uid)
+				   .put3(" for %q{%d/%d}", spec.render, spec.asMethod().index, spec.asMethod().uid).outln();
+		}
+		return b.graph.valConst(Function.funcRefType(wrappee.getFuncType()), FuncVal.new(wrappee));
+	}
 	// generate a wrapper for a function so it can appear as a supertype
 	def genWrappedFunction(ra: ReachabilityAnalyzer, ft: Type, tt: Type, spec: IrSpec, rnorm: TypeNorm) -> IrSpec {
 		// rnorm may be null, but if not, indicates the eventual normed receiver type
@@ -284,7 +315,7 @@ class FunctionWrappers {
 				args[i] = opTypeSubsume(ra, block, tsig.paramTypes[i-1], fsig.paramTypes[i-1], args[i]);
 				var op: SsaApplyOp;
 				if (SsaApplyOp.?(args[i]) &&
-				    (op = SsaApplyOp.!(args[i])).op.opcode == Opcode.TypeSubsume) {
+				    Opcode.TypeSubsume.?((op = SsaApplyOp.!(args[i])).op.opcode)) {
 					ra.analyzeOp(op, null);  // may request a mapper
 				}
 			}
@@ -293,10 +324,10 @@ class FunctionWrappers {
 		var op: Operator;
 		var nonClass = (rnorm != null && !V3.isClass(rnorm.newType));
 		if (V3.isComponent(receiver) || nonClass) {
-			op = V3Op.newCallMethod(spec);
+			op = Opcode.CallMethod(spec).op();
 			if (!nonClass) args[0] = inner.graph.nullReceiver();
 		} else {
-			op = V3Op.newCallClassMethod(spec);
+			op = Opcode.CallClassMethod(spec).op();
 		}
 		apply = block.addApply(null, op, args);
 		if (ftype.returnType() != ttype.returnType()) {
@@ -346,6 +377,7 @@ class FunctionWrappers {
 	}
 	private def tryWrapFuncSubsume(ra: ReachabilityAnalyzer, b: SsaBuilder, ft: Type, tt: Type, x: SsaInstr) -> SsaInstr {
 		if (!b.context.compiler.NormConfig.WrapFuncTypeSubsume) return null;
+		if (AnyFuncType.?(ft)) return null;
 		if (tt.typeCon.kind == Kind.FUNCREF) {
 			if (ft == tt) return x;
 			if (SsaConst.?(x)) {
@@ -358,7 +390,7 @@ class FunctionWrappers {
 			if (ft != Null.TYPE) {
 				// convert to call to mapper
 				var spec = getMapper(ft, tt);
-				var op = V3Op.newCallMethod(spec);
+				var op = Opcode.CallMethod(spec).op();
 				var args = [b.graph.nullReceiver(), x];
 				return b.addApply(null, op, args);
 			}
@@ -394,23 +426,6 @@ class FunctionWrappers {
 					      nspec.asMethod().index, nspec.asMethod().uid).outln();
 		}
 		return rm;
-	}
-	// obtains a wrapper for a function and return the IrSpec for the RaMethod for that wrapper
-	def genWrappedFunctionRASpec(ra: ReachabilityAnalyzer, ft: Type, tt: Type, spec: IrSpec) -> IrSpec {
-		if (CLOptions.PRINT_WRAP_EXTRA.get()) {
-			var m = spec.asMethod();
-			printWrap().put3("genWrappedFunctionRASpec: method %q{%d/%d}",
-					      spec.render, m.index, m.uid).outln();
-		}
-		var rm = genWrappedFunctionRaMethod(ra, ft, tt, spec, null);
-		var raSpec = rm.getSpec();
-		if (CLOptions.PRINT_WRAP_EXTRA.get()) {
-			var m = spec.asMethod();
-			printWrap().put3("genWrappedFunctionRASpec: returning %q{%d/%d",
-					      raSpec.render, raSpec.asMethod().index, raSpec.asMethod().uid)
-					.put1("/%d}", rm.uid).outln();
-		}
-		return raSpec;
 	}
 	def normWrappingTables(rn: ReachabilityNormalizer) {
 		var ra = rn.ra;
@@ -544,7 +559,7 @@ class FunctionWrappers {
 			if (CLOptions.PRINT_WRAP.get()) {
 				printWrap().put2("populateMapped: map %q to %q", wrappee.render, wrapper.render).outln();
 			}
-			var compOp = V3Op.newRefEq(ft);
+			var compOp = Opcode.RefEq(ft).op();
 			var fconst = context.graph.valConst(ft, FuncVal.new(wrappee));
 			var args: Array<SsaInstr> = [SsaInstr.!(params[1]), fconst];
 			var comp = block.addApply(null, compOp, args);
@@ -644,7 +659,7 @@ class FunctionWrappers {
 			if (CLOptions.PRINT_WRAP.get()) {
 				printWrap().put2("genUnmapper: unmap %q to %q", wrapper.render, wrappee.render).outln();
 			}
-			var compOp = V3Op.newRefEq(t);
+			var compOp = Opcode.RefEq(t).op();
 			var fconst = inner.graph.valConst(t, FuncVal.new(wrapper));
 			var args: Array<SsaInstr> = [SsaInstr.!(params[1]), fconst];
 			var comp = block.addApply(null, compOp, args);

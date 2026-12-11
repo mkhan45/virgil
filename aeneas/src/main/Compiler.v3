@@ -56,19 +56,30 @@ class OptimizationFlags {
 		// don't skip any characters
 	}
 }
+def getOptLevelFromOptions() -> int {
+	if(CLOptions.O4.val) return 4;
+	if(CLOptions.O3.val) return 3;
+	if(CLOptions.O2.val) return 2;
+	if(CLOptions.O1.val) return 1;
+	if(CLOptions.O0.val) return 0;
+	return 1;
+}
 // A stateless representation of a compiler that is configured once at startup
 // and then can be reused to compile various programs.
 class Compiler(target: Target) {
 	def optError = ErrorGen.new(1);
 	def flags = OptimizationFlags.new(CLOptions.OPT.get(), optError);
-	def level = if(CLOptions.O3.val, 3, if(CLOptions.O2.val, 2, if(CLOptions.O1.val, 1, if(CLOptions.O0.val, 0, 1))));
-	def DebugSymbol = CLOptions.DEBUG.get() || ((CLOptions.DWARF.get() || CLOptions.DWARF_LINE.get()) && LinuxTarget.?(target));
+	def level = getOptLevelFromOptions();
+	def DebugSymbol = CLOptions.DEBUG.get() || (dwarfEnabled() && emitsDwarf(target));
+	def DebugVars = CLOptions.DEBUG.get() || (CLOptions.DWARF.get() && emitsDwarf(target));
 	def printSsaMatcher = CLOptions.PRINT_SSA.get();
 	def printLicmMatcher = CLOptions.PRINT_LICM.get();
 	def printMachMatcher = CLOptions.PRINT_MACH.get();
 	def statsMatcher = CLOptions.PRINT_SSA_STATS.get();
 	def printOptMatcher = CLOptions.PRINT_OPT.get();
+	def verifySsaMatcher = CLOptions.VERIFY_SSA.get();
 	def useGlobalRegAllocMatcher = if(CLOptions.DWARF.get(), VstMatcher.None, if(level >= 2, VstMatcher.All, CLOptions.USE_GLOBALREGALLOC.get()));
+	def RegAllocCoalesce = CLOptions.REGALLOC_COALESCE.val || level >= 4;
 	def unboxVariantsOpt = CLOptions.UNBOX_VARIANTS.get();
 	def variantUnboxMatcher = if(unboxVariantsOpt != null, GlobMatcher.new(unboxVariantsOpt));
 	var ssaMon: IrSpec -> void;
@@ -80,6 +91,7 @@ class Compiler(target: Target) {
 	var VstInit			= true;
 	var GenVariantEqual		= false;
 	var Reachability		= CLOptions.RA.get();
+	var Emit			= true;
 	var linking			= CLOptions.LINKING.get();
 	// reachability/normalization settings
 	def NormConfig			= NormalizerConfig.new();
@@ -99,14 +111,11 @@ class Compiler(target: Target) {
 	var LocalRegAlloc		= flags.get("LocalRegAlloc", level >= 1) && !CLOptions.DWARF.get();
 	var NormOptimize		= flags.get("NormOptimize", level >= 2);
 	var MachOptimize		= flags.get("MachOptimize", level >= 2);
-	var LoopInvariantCodeMotion	= flags.get("LoopInvariantCodeMotion", CLOptions.LICM.val);
+	var VstBuildOpt			= flags.get("VstBuildOpt", false);
+	var NormBuildOpt		= flags.get("NormBuildOpt", false);
+	var MachBuildOpt		= flags.get("MachBuildOpt", false);
+	var LoopInvariantCodeMotion	= flags.get("LoopInvariantCodeMotion", CLOptions.LICM.val || level >= 4);
 	var IrAlloc			= CLOptions.IR_ALLOC.get();
-	var firstEnabled		= CLOptions.FIRST_ENABLED.get();
-	var lastEnabled			= CLOptions.LAST_ENABLED.get();
-	var firstDisabled		= CLOptions.FIRST_DISABLED.get();
-	var lastDisabled		= CLOptions.LAST_DISABLED.get();
-	var optCount			= 0;  // count of optimization decision points
-	private var doOptEnabledCheck = false;
 	// XXX: flags for folding, reduction, typechecks, dead code, phi simplification
 	// XXX: implement CSE and code motion
 	// unsafe optimization settings; for performance testing only
@@ -134,33 +143,6 @@ class Compiler(target: Target) {
 
 		// target configures the compiler only once
 		if (target != null) target.configureCompiler(this);
-		doOptEnabledCheck = !(firstEnabled == CLOptions.FIRST_ENABLED.init &&
-				      lastEnabled == CLOptions.LAST_ENABLED.init &&
-				      firstDisabled == CLOptions.FIRST_DISABLED.init &&
-				      lastDisabled == CLOptions.LAST_DISABLED.init);
-	}
-
-	def optEnabledAt(count: int) -> bool {
-		if (count < firstEnabled || count > lastEnabled) return false;
-		if (count < firstDisabled || count > lastDisabled) return true;
-		return false;
-	}
-	def optEnabled(s: string, meth: IrMethod, block: SsaBlock, inst: SsaInstr) -> bool {
-		if (!doOptEnabledCheck) return true;
-		// want to identify enabled / disabled and transitions
-		var prev = optCount++;
-		var prevEnabled = optEnabledAt(prev);
-		var nowEnabled = optEnabledAt(optCount);
-		if (nowEnabled && !prevEnabled) {
-			var sb = Terminal.buf.yellow().put1("First enabled after disabled optimization #%d: ", optCount).end();
-			showPoint(sb, s, meth, block, inst);
-			sb.outln();
-		} else if (prevEnabled && !nowEnabled) {
-			var sb = Terminal.buf.yellow().put1("First disabled after enabled optimization #%d: ", optCount).end();
-			showPoint(sb, s, meth, block, inst);
-			sb.outln();
-		}
-		return nowEnabled;
 	}
 	def setLinkingModel(default: LinkingModel, supported: LinkingModel.set) {
 		if (linking == LinkingModel.NONE) return;
@@ -170,32 +152,6 @@ class Compiler(target: Target) {
 			optError.addError(null, null, "target does not support linking model", linking.opt);
 		}
 	}
-	def showPoint(sb: StringBuilder, s: string, meth: IrMethod, block: SsaBlock, inst: SsaInstr) {
-		var sep = "";
-		if (s != null && s.length > 0) {
-			sb.put1("%s", s);
-			sep = "  ";
-		}
-		if (meth != null) {
-			sb.put3("%sMethod %q.%q", sep, meth.receiver.render, meth.render);
-			sep = "  ";
-		}
-		if (block != null) {
-			sb.put2("%sBlock #%d", sep, block.uid);
-			sep = "  ";
-		}
-		if (inst != null) {
-			sb.put2("%sSsaInst #%d", sep, inst.uid);
-		}
-	}
-
-	def showOptCount() -> bool {
-		if (doOptEnabledCheck) {
-			Terminal.buf.yellow().put1("Number of optimization decision points: %d", optCount).end().outln();
-		}
-		return true;
-	}
-
 	def getOutputFileName(fileName: string, ext: string) -> string {
 		return Paths.assemble(CLOptions.OUTPUT.get(), fileName, ext);
 	}
@@ -250,8 +206,7 @@ class Compilation(compiler: Compiler, prog: Program) {
 			&& (!compiler.VstVerify || verify())
 			&& (!compiler.VstInit || init())
 			&& (!compiler.Reachability || reachability())
-			&& emit()
-			&& compiler.showOptCount()
+			&& (!compiler.Emit || emit())
 			&& prog.ERROR.noErrors;
 	}
 	def parse() -> bool {
@@ -290,8 +245,9 @@ class Compilation(compiler: Compiler, prog: Program) {
 		return prog.ERROR.noErrors;
 	}
 	def init() -> bool {
-		prog.initState = Array.new(prog.ir.init.length);
-		prog.compRecords = Array.new(prog.vst.numComponents);
+		var state = prog.state = State.new(prog);
+		state.initState = Array.new(prog.ir.init.length);
+		state.compRecords = Array.new(prog.vst.numComponents);
 		prog.strRecords = Array.new(prog.vst.numStrings);
 		for (i < prog.vst.components.length) {
 			var decl = prog.vst.components[i], t = decl.getDeclaredType();
@@ -301,14 +257,14 @@ class Compilation(compiler: Compiler, prog: Program) {
 				var v = prog.getDefaultValue(f.fieldType);
 				record.values[f.index] = v;
 			}
-			prog.compRecords[decl.recordIndex] = record;
+			state.compRecords[decl.recordIndex] = record;
 		}
 		var invoker = getInterpreter();
-		for (i < prog.initState.length) {
-			if (prog.initState[i] == InitState.Uninit) {
-				prog.initState[i] = InitState.Running;
+		for (i < state.initState.length) {
+			if (state.initState[i] == InitState.Uninit) {
+				state.initState[i] = InitState.Running;
 				if (!runInitMethod(prog.ir.init[i], invoker)) break;
-				prog.initState[i] = InitState.Done;
+				state.initState[i] = InitState.Done;
 			}
 		}
 		return prog.ERROR.noErrors;
@@ -356,7 +312,7 @@ class Compilation(compiler: Compiler, prog: Program) {
 		}
 		return true;
 	}
-	def runMain() -> Result {
+	def runMain(args: Array<string>) -> Result {
 		var main = prog.getMain();
 		if (main == null) return null;
 		inRunMain = true;
@@ -365,7 +321,6 @@ class Compilation(compiler: Compiler, prog: Program) {
 		var atypes = prog.getMain().getParamTypes();
 		if (atypes.length == 1 && atypes[0] == V3.stringArrayType) {
 			// box the argument as an array of strings
-			var args = prog.args;
 			var array = prog.newRecord(V3.stringArrayType, args.length);
 			for (i < args.length) {
 				array.values[i] = Byte.boxString(args[i], prog);
@@ -396,6 +351,10 @@ class Compilation(compiler: Compiler, prog: Program) {
 		if (meth.ssa == null) {
 			var context = SsaContext.new(compiler, prog).enterSpec(memberRef);
 			var gen = VstSsaGen.new(context, prog.opBuilder);
+			if (compiler.VstBuildOpt) {
+				var opt = gen.opt = SsaOptimizer.new(context);
+				opt.remove_pure_ops = false; // instructions have no uses yet when added
+			}
 			gen.recordDirectCalls = compiler.InlineEarly || CLOptions.INLINE.val != VstMatcher.None;
 			var graph = gen.generate();
 			context.verify();
@@ -407,15 +366,13 @@ class Compilation(compiler: Compiler, prog: Program) {
 			}
 			if (compiler.VstControlOpt && graph.isMultiBlock()) {
 				// Perform control flow optimizations.
-				SsaCfOptimizer.new(context).optimize();
+				SsaOptimizer.new(context).optControlFlow();
 				context.printSsa("Control Optimized");
 			}
-			if (compiler.PostpassOptimize &&
-			    compiler.optEnabled("(gen)", meth, null, null)) {
+			if (compiler.PostpassOptimize) {
 				// Run the post-pass optimizer.
 				var opt = SsaOptimizer.new(context);
-				opt.iopt.optimize_loads = compiler.LoadOptimize &&
-							  compiler.optEnabled("(gen loads)", meth, null, null);
+				opt.optimize_loads = compiler.LoadOptimize;
 				opt.optGraph();
 				context.printSsa("Postpass Optimized");
 			}
@@ -424,12 +381,24 @@ class Compilation(compiler: Compiler, prog: Program) {
 		return meth.ssa;
 	}
 }
+def dwarfEnabled() -> bool {
+	return CLOptions.DWARF.get() || CLOptions.DWARF_LINE.get();
+}
+def emitsDwarf(target: Target) -> bool {
+	return target != null && target.supportsDwarf;
+}
 // Configures compilation based on the properties of a target platform, including
 // instruction set, operating system, etc.
 class Target(name: string) {
 	var typedMain: bool;
 	var refPatterns: RefPatterns;
 	var requireMain: bool = true;
+	var supportsDwarf: bool;	// backend can emit DWARF debug information
+
+	// Declare that this target's backend emits DWARF debug information.
+	def withDwarf() -> this {
+		supportsDwarf = true;
+	}
 
 	def configureCompiler(compiler: Compiler) { }
 	def configureProgram(prog: Program) { }
